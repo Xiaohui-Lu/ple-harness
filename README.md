@@ -22,14 +22,13 @@ checklist, and three tools (`bash`, `read_file`, `write_file`). Each tool call
 runs in the task container and its result goes back to the model with the
 remaining task time, until the model answers without calling a tool.
 
-**The audit.** That answer is not accepted as it stands. The worker is sent
-back to write an audit file with one line per `HARD` item: the value it reads
-out of the delivered file, and `PASS`, `FAIL` or `NA`. It fixes what fails.
-The harness then reads the audit file itself and counts, in code, the `HARD`
-items that have no line and the lines that still say `FAIL`. If there are any,
-the worker gets them back by ID. This repeats for up to `GATE_ROUNDS` rounds.
-An audit round has a cap on tool-calling turns, because each of its turns
-re-reads the worker's whole conversation.
+**The audit (off by default).** With `GATE_ROUNDS` above 0 the worker's answer
+is not accepted as it stands. The worker is sent back to write an audit file
+with one line per `HARD` item: the value it reads out of the delivered file,
+and `PASS`, `FAIL` or `NA`. It fixes what fails. The harness then reads the
+audit file itself and counts, in code, the `HARD` items that have no line, the
+lines that still say `FAIL`, and the `PASS` lines whose evidence names another
+file than the checklist names for the item. Those go back to the worker by ID.
 
 The rest is the `minimal` sample's loop: a reply cut off at the output limit is
 continued, transient API failures are retried with backoff, old tool results
@@ -41,21 +40,29 @@ the deadline the model is asked for its summary.
 In the baseline runs the loop stopped after 3 to 17 percent of the time limit,
 and its own checks looked at file formats, not at delivered values. Rules it
 had read were not met in the deliverables, and requirement registers missed
-rows.
+rows. Four versions of a check before finishing were measured on one task,
+`frame-extension-method`, where the plain loop scores 0.360 for $1.56:
 
-Two earlier versions put the check into a reviewer with a fresh conversation.
-The first reviewer derived the requirements itself; it spent its turns
-re-reading the sources and the worker's scripts, caught none of the
-constraints the grader failed on three tasks, and answered `PASS` when its
-turns ran out. The second got a checklist from an extractor first. The
-extractor was the cheap and thorough part: on the task measured it read all 12
-sources in full and listed 248 requirements for $0.66 of a $5.31 run. The
-reviewer was the
-expensive and unreliable part: it reported nothing as unchecked while three
-design constraints still failed. So the extractor stayed and moved to the
-start, where the worker can design from its list; the check went back into the
-worker's conversation, which already holds the context; and the count of what
-was checked is done by the harness from a file, not taken from a model's word.
+| Version | Score | Hard rules missing from the register | Cost |
+|---|---|---|---|
+| A reviewer in a fresh conversation | 0.360 | 3 | $2.96 |
+| An extractor's checklist, then that reviewer | 0.358 | 2 | $5.31 |
+| The checklist before the work, then a self-audit the harness counts | 0.372 | 0 | $2.38 |
+| The same, and audit evidence must come from the file the checklist names | 0.413 | 0 | $4.20 |
+
+What held up is the checklist. The extractor reads all 12 sources of that task
+in full and lists about 200 requirements for $0.55, and with the list in its
+task message the worker registered every hard rule in both runs that had it,
+which no run without it did.
+
+What did not hold up is the check. The reviewer spent its turns re-reading the
+sources and answered `PASS` when they ran out. The self-audit is cheaper and
+the harness can count its lines, but the model marks its own design as
+compliant: asked for evidence it first cited the register, and once the
+harness sent those lines back it restated the conclusion without numbers. No
+version caught one of the three design constraints the grader fails. So the
+checklist is on and the audit is off by default; it stays in the code as a
+switch for a stronger model.
 
 ## Settings
 
@@ -64,7 +71,7 @@ Set these under `env:` in `submission.yaml`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `LEDGER` | `1` | `0` leaves out the checklist |
-| `GATE_ROUNDS` | `2` | Audit rounds; `0` leaves out the audit. With both left out this is the plain loop, for comparison runs. |
+| `GATE_ROUNDS` | `0` | Audit rounds after the worker answers. With this at `0` and `LEDGER=0` it is the plain loop, for comparison runs. |
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
 | `AUDIT_STEPS` | `60` | Tool-calling turns one audit round may take |
 | `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |

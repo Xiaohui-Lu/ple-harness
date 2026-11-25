@@ -29,8 +29,9 @@
    of the delivered file, and PASS, FAIL or NA. It fixes what fails. The
    harness then reads the audit file itself and counts the HARD items that have
    no line and the lines that still say FAIL; if there are any, the worker gets
-   them back by ID. Up to `GATE_ROUNDS` rounds; `GATE_ROUNDS=0` leaves the
-   audit out.
+   them back by ID, with the PASS lines whose evidence names another file than
+   the checklist does. Up to `GATE_ROUNDS` rounds. The audit is off by default
+   (`GATE_ROUNDS=0`).
 
 With both left out this is the `minimal` sample's loop.
 """
@@ -96,8 +97,10 @@ CACHE_MARK = "claude" in MODEL.lower()
 
 # Whether an extractor writes the requirements checklist before the work.
 LEDGER = os.environ.get("LEDGER", "1") != "0"
-# Audit rounds after the worker's answer.
-GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "2"))
+# Audit rounds after the worker's answer. Off by default: on Gemini 3.8 Flash
+# four versions of a check before finishing caught no design failure and cost
+# as much as the work itself (see the README).
+GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "0"))
 # Tool-calling turns the checklist and one audit round may take. The worker's
 # conversation is long by the time of the audit, so every audit turn re-reads
 # all of it: the cap bounds the cost.
