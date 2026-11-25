@@ -111,6 +111,14 @@ LOG_CHARS = 18_000  # one log message holds this much of a checklist or audit
 IDS_SHOWN = 150  # IDs named when the audit is sent back; the rest are counted
 # An item ID as the extractor is asked to write it: a tag, a hyphen, a number.
 ITEM_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-\d+[a-z]?")
+# A file name in a checklist or audit line, told by a common extension so that
+# a clause number or a field such as scaffold.bays is not taken for one.
+FILE_NAME = re.compile(
+    r"[\w.-]*\w\.(?:json|csv|tsv|md|txt|xlsx|xlsm|xls|docx|doc|pdf|pptx|dxf|dwg"
+    r"|ifc|xml|zip|yaml|yml|html|py|png|jpg|svg|step|stp|stl|fcstd|idf|geojson"
+    r"|kml|shp|sec)\b",
+    re.I,
+)
 # The checklist is written, and an audit round starts, only with this much of
 # the task's time left.
 GATE_MIN_SEC = int(os.environ.get("GATE_MIN_SEC", "1200"))
@@ -174,6 +182,10 @@ ID | PASS, FAIL or NA | the value or text you read out of the delivered file for
 
 - Read each delivered value out of the final files with a command now. Do not fill a line from memory or from a check \
 you ran earlier. Write scripts that cover many items in one run.
+- Take the evidence from the file the checklist names for the item. A row in a register or a sentence in a note shows \
+that a rule is listed; it does not show that the design meets it.
+- For an item that limits a quantity, write the limit and the delivered quantity side by side, each with its unit, \
+and count everything the rule says to count.
 - NA is only for an item that cannot apply to these deliverables; say why in the third field.
 - An item about what a register or list has to contain is PASS only if the delivered register holds it.
 
@@ -607,25 +619,59 @@ def hard_items(checklist):
   return ids
 
 
-def audit_state(audit, hard):
+def evidence_files(checklist):
+  """Maps each checklist item to the files its last field names.
+
+  The last field of a checklist line says what in the deliverables shows the
+  requirement, and usually names a file.
+
+  Args:
+    checklist: The checklist text, one item per line.
+
+  Returns:
+    A dictionary from upper-case item ID to the set of lower-case file names in
+    the item's last field, for the items that name any.
+  """
+  out = {}
+  for line in checklist.splitlines():
+    parts = fields(line)
+    if parts and len(parts) > 2:
+      names = {n.lower() for n in FILE_NAME.findall(parts[-1])}
+      if names:
+        out[parts[0].upper()] = names
+  return out
+
+
+def audit_state(audit, hard, shown):
   """Compares the worker's audit file with the checklist.
 
   Args:
     audit: The audit text, one `ID | verdict | delivered` line per item.
     hard: The IDs of the checklist's HARD items.
+    shown: The files the checklist names per item, from `evidence_files()`.
 
   Returns:
-    A tuple of the HARD IDs that have no audit line, and the IDs whose line
-    says FAIL.
+    A tuple of three ID lists: the HARD items that have no audit line; the
+    lines that say FAIL; and the HARD lines marked PASS whose evidence names
+    none of the files the checklist names for the item, which is how a line
+    looks that was filled from a register or a note instead of the design.
   """
-  verdicts = {}
+  verdicts, evidence = {}, {}
   for line in audit.splitlines():
     parts = fields(line)
     if parts:
       verdicts[parts[0].upper()] = parts[1].upper()
+      evidence[parts[0].upper()] = " ".join(parts[2:]).lower()
   missing = [i for i in hard if i.upper() not in verdicts]
   failed = [i for i, v in verdicts.items() if v.startswith("FAIL")]
-  return missing, failed
+  elsewhere = [
+      i
+      for i in hard
+      if verdicts.get(i.upper(), "").startswith("PASS")
+      and i.upper() in shown
+      and not any(name in evidence[i.upper()] for name in shown[i.upper()])
+  ]
+  return missing, failed, elsewhere
 
 
 def named(ids):
@@ -710,19 +756,21 @@ async def extract(session, task):
   return text
 
 
-async def audit(session, work, hard):
+async def audit(session, work, hard, shown):
   """Sends the worker back to audit its deliverables, for up to `GATE_ROUNDS`.
 
   The first round asks for the audit file. After each round the harness reads
   the file itself: the worker saying it is done is not taken for the count.
-  With a checklist, a later round names the HARD items that still have no line
-  and the lines that still say FAIL. Without one there is nothing to compare
-  the file with, so there is one round.
+  With a checklist, a later round names the HARD items that still have no line,
+  the lines that still say FAIL, and the lines whose evidence comes from
+  another file than the checklist names. Without a checklist there is nothing
+  to compare the file with, so there is one round.
 
   Args:
     session: Active `taskbridge.Session` for the task.
     work: The worker's conversation, continued in place.
     hard: The IDs of the checklist's HARD items; empty without a checklist.
+    shown: The files the checklist names per item, from `evidence_files()`.
 
   Returns:
     The worker's latest summary, or `""` if no round produced one.
@@ -752,14 +800,15 @@ async def audit(session, work, hard):
         or summary
     )
     text = await read_text(session, AUDIT_FILE)
-    missing, failed = audit_state(text, hard)
+    missing, failed, elsewhere = audit_state(text, hard, shown)
     await session.log(
         f"gate: audit {n} done: {len(text.splitlines())} lines,"
         f" {len(hard) - len(missing)} of {len(hard)} HARD items have a line,"
-        f" {len(failed)} FAIL"
+        f" {len(failed)} FAIL, {len(elsewhere)} with evidence from another file"
+        " than the checklist names"
     )
     await log_long(session, f"audit {n}", text)
-    if not hard or not (missing or failed):
+    if not hard or not (missing or failed or elsewhere):
       break
     findings = []
     if missing:
@@ -769,6 +818,14 @@ async def audit(session, work, hard):
       )
     if failed:
       findings.append(f"{len(failed)} lines still say FAIL: {named(failed)}.")
+    if elsewhere:
+      findings.append(
+          f"{len(elsewhere)} lines say PASS on evidence from another file than"
+          " the one the checklist names for the item. A register row or a note"
+          " shows that a rule is listed, not that the design meets it. For"
+          " each, read the value from the file the checklist names, judge the"
+          f" design itself, and rewrite the line: {named(elsewhere)}."
+      )
     ask = AUDIT_MORE.format(audit=AUDIT_FILE, findings="\n".join(findings))
   return summary
 
@@ -798,7 +855,9 @@ async def solve(session):
   work = conversation(SYSTEM, session, brief)
   summary = await agent(session, work, WRAP_UP_SEC, final=True)
   if GATE_ROUNDS > 0 and roomy:
-    summary = await audit(session, work, hard) or summary
+    summary = (
+        await audit(session, work, hard, evidence_files(checklist)) or summary
+    )
   return summary or session.final_message
 
 
