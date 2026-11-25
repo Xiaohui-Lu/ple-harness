@@ -8,47 +8,54 @@ being extended one measured change at a time. It runs on the Google-sponsored
 
 ## How it works
 
-`solve(session)` in `serve.py` runs two stages.
+`solve(session)` in `serve.py` runs three stages.
 
-**The worker.** `agent()` sends a system prompt, the task instruction, and
-three tools (`bash`, `read_file`, `write_file`). Each tool call runs in the
-task container and its result goes back to the model with the remaining task
-time, until the model answers without calling a tool.
+**The checklist.** Before the work starts, an extractor in a conversation of
+its own reads every requirement source of the task from start to end and
+writes a checklist under `/tmp/gate/reqs/`, one file per source and one line
+per requirement: an ID, where it is stated, the requirement with its value,
+`HARD` or `SOFT`, and what in the deliverables shows it. It can write only
+under `/tmp`. The harness joins the files and logs the checklist.
 
-**The acceptance gate.** That answer is not accepted as it stands. In the
-baseline runs the loop stopped after a fraction of the time limit, with checks
-that looked at file formats and not at the delivered values. So the gate does
-the check from outside the worker's conversation, each role in a fresh
-conversation of its own:
+**The worker.** `agent()` sends a system prompt, the task instruction with the
+checklist, and three tools (`bash`, `read_file`, `write_file`). Each tool call
+runs in the task container and its result goes back to the model with the
+remaining task time, until the model answers without calling a tool.
 
-1. An extractor reads every requirement source of the task from start to end
-   and writes an acceptance checklist under `/tmp/gate/reqs/`, one file per
-   source and one line per requirement: where it is stated, the requirement
-   with its value, hard or soft, and what in the deliverables shows it.
-2. A reviewer gets the task, the checklist and the worker's summary. It opens
-   the delivered files, pulls the delivered values out with commands, and
-   checks them item by item, the hard items first. It replies `PASS`, or a
-   numbered list of gaps followed by the items it did not get to. A review cut
-   short by its step cap is therefore not a pass.
-3. The gaps go back to the worker, which checks each one against its source,
-   fixes the design or document, regenerates the affected deliverables, and
-   answers again.
-
-Steps 2 and 3 repeat for up to `GATE_ROUNDS` rounds while time remains; the
-checklist is written once, and a later review starts from the earlier gaps and
-the unchecked items. The extractor and the reviewer can write only under
-`/tmp`. Each role has a cap on tool-calling turns, because every fix turn
+**The audit.** That answer is not accepted as it stands. The worker is sent
+back to write an audit file with one line per `HARD` item: the value it reads
+out of the delivered file, and `PASS`, `FAIL` or `NA`. It fixes what fails.
+The harness then reads the audit file itself and counts, in code, the `HARD`
+items that have no line and the lines that still say `FAIL`. If there are any,
+the worker gets them back by ID. This repeats for up to `GATE_ROUNDS` rounds.
+An audit round has a cap on tool-calling turns, because each of its turns
 re-reads the worker's whole conversation.
-
-A first version had a single reviewer that derived the requirements itself.
-It spent its turns re-reading the sources and the worker's scripts, found none
-of the constraints the grader failed on three tasks, and answered `PASS` when
-its turns ran out. The checklist and the "not checked" line come from that.
 
 The rest is the `minimal` sample's loop: a reply cut off at the output limit is
 continued, transient API failures are retried with backoff, old tool results
 are trimmed when the endpoint reports a full context, and four minutes before
 the deadline the model is asked for its summary.
+
+## Why it is built this way
+
+In the baseline runs the loop stopped after 3 to 17 percent of the time limit,
+and its own checks looked at file formats, not at delivered values. Rules it
+had read were not met in the deliverables, and requirement registers missed
+rows.
+
+Two earlier versions put the check into a reviewer with a fresh conversation.
+The first reviewer derived the requirements itself; it spent its turns
+re-reading the sources and the worker's scripts, caught none of the
+constraints the grader failed on three tasks, and answered `PASS` when its
+turns ran out. The second got a checklist from an extractor first. The
+extractor was the cheap and thorough part: on the task measured it read all 12
+sources in full and listed 248 requirements for $0.66 of a $5.31 run. The
+reviewer was the
+expensive and unreliable part: it reported nothing as unchecked while three
+design constraints still failed. So the extractor stayed and moved to the
+start, where the worker can design from its list; the check went back into the
+worker's conversation, which already holds the context; and the count of what
+was checked is done by the harness from a file, not taken from a model's word.
 
 ## Settings
 
@@ -56,12 +63,11 @@ Set these under `env:` in `submission.yaml`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GATE_ROUNDS` | `2` | Review-and-fix rounds. `0` gives the plain loop, for comparison runs. |
+| `LEDGER` | `1` | `0` leaves out the checklist |
+| `GATE_ROUNDS` | `2` | Audit rounds; `0` leaves out the audit. With both left out this is the plain loop, for comparison runs. |
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
-| `REVIEW_STEPS` | `60` | Tool-calling turns one review may take |
-| `FIX_STEPS` | `60` | Tool-calling turns one fix may take |
-| `GATE_MIN_SEC` | `1200` | A round starts only with this much task time left |
-| `FIX_MIN_SEC` | `600` | A review wraps up with this much time left, kept for the fix |
+| `AUDIT_STEPS` | `60` | Tool-calling turns one audit round may take |
+| `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |
 | `MAX_OUTPUT_TOKENS` | `32000` | Lower it for a model with a small context window |
 | `REASONING_EFFORT` | the model's highest | Overrides the reasoning level |
 
@@ -69,7 +75,7 @@ Set these under `env:` in `submission.yaml`.
 
 | File | Purpose |
 |---|---|
-| `serve.py` | The worker loop, the acceptance gate, and the tool definitions |
+| `serve.py` | The checklist, the worker loop, the audit, and the tool definitions |
 | `taskbridge.py` | Serve protocol implementation, unchanged from the kit |
 | `requirements.txt` | Pinned `openai` and `websockets` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |

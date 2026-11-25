@@ -13,27 +13,26 @@
 # limitations under the License.
 #
 # Modified by Xiaohui Lu, 2026: the loop of the `minimal` sample became
-# `agent()`, and `solve()` gained the acceptance gate (the reviewer and the
-# fix rounds).
+# `agent()`; the requirements checklist and the audit against it are new.
 
-"""A tool-calling loop that has its work reviewed before it finishes.
+"""A tool-calling loop with a requirements checklist and an audit against it.
 
-The worker gets the task and three tools that act in the task container. Each
-tool call runs there and its result goes back to the model, until the model
-answers without calling a tool.
+1. The checklist. Before the work starts, an extractor in a conversation of its
+   own reads every requirement source of the task from start to end and writes
+   a checklist, one line per requirement, marked HARD or SOFT. `LEDGER=0`
+   leaves this out.
+2. The worker. It gets the task, the checklist, and three tools that act in the
+   task container. Each tool call runs there and its result goes back to the
+   model, until the model answers without calling a tool.
+3. The audit. That answer is not accepted as it stands. The worker is sent back
+   to write an audit file with one line per HARD item: the value it reads out
+   of the delivered file, and PASS, FAIL or NA. It fixes what fails. The
+   harness then reads the audit file itself and counts the HARD items that have
+   no line and the lines that still say FAIL; if there are any, the worker gets
+   them back by ID. Up to `GATE_ROUNDS` rounds; `GATE_ROUNDS=0` leaves the
+   audit out.
 
-That answer is not accepted as it stands. An acceptance gate follows, each of
-its roles in a fresh conversation:
-
-1. An extractor reads every requirement source of the task from start to end
-   and writes a checklist, one line per requirement.
-2. A reviewer gets the task, the checklist and the worker's summary, opens the
-   delivered files and checks them item by item. It names the gaps it confirms
-   and the items it did not get to.
-3. The gaps go back to the worker, which fixes them and answers again.
-
-Steps 2 and 3 repeat for up to `GATE_ROUNDS` rounds while time remains; the
-checklist is written once. `GATE_ROUNDS=0` is the plain loop.
+With both left out this is the `minimal` sample's loop.
 """
 
 import asyncio
@@ -57,25 +56,20 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is almost up. Stop and reply with your summary.",
 }
-# What each role of the gate is told when its time or its steps run out. A
-# reviewer that has not finished must say so: a review cut short is not a pass.
+# What the extractor and an audit round are told when their time or their
+# steps run out.
 STEP_OVER = {
     "role": "user",
-    "content": "This step is over. Stop and reply with your answer now.",
+    "content": (
+        "This step is over. Stop and give your final answer now, in the form"
+        " the task asks for it."
+    ),
 }
 EXTRACT_OVER = {
     "role": "user",
     "content": (
         "This step is over. Stop and reply now: the number of sources you read"
         " in full, and the path of every source you did not finish."
-    ),
-}
-REVIEW_OVER = {
-    "role": "user",
-    "content": (
-        "This step is over. Stop and reply now with the gaps you have"
-        " confirmed, then the NOT CHECKED line. Reply PASS only if you checked"
-        " every HARD item."
     ),
 }
 RESULT_CHARS = 20_000  # a longer tool result loses its middle
@@ -100,22 +94,27 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # providers cache automatically without markers.
 CACHE_MARK = "claude" in MODEL.lower()
 
-# The acceptance gate. Each round is one review and, if it names gaps, one fix.
+# Whether an extractor writes the requirements checklist before the work.
+LEDGER = os.environ.get("LEDGER", "1") != "0"
+# Audit rounds after the worker's answer.
 GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "2"))
-# Tool-calling turns the checklist, a review and a fix may take. The worker's
-# conversation is long by then, so every fix turn re-reads all of it: the caps
-# bound the cost.
+# Tool-calling turns the checklist and one audit round may take. The worker's
+# conversation is long by the time of the audit, so every audit turn re-reads
+# all of it: the cap bounds the cost.
 EXTRACT_STEPS = int(os.environ.get("EXTRACT_STEPS", "60"))
-REVIEW_STEPS = int(os.environ.get("REVIEW_STEPS", "60"))
-FIX_STEPS = int(os.environ.get("FIX_STEPS", "60"))
+AUDIT_STEPS = int(os.environ.get("AUDIT_STEPS", "60"))
 REQS = "/tmp/gate/reqs"  # the extractor's files, one per requirement source
-CHECKLIST = "/tmp/gate/checklist.md"  # those files joined, for the fix rounds
-CHECKLIST_CHARS = 150_000  # a longer checklist reaches the reviewer cut short
-# a round starts only with this much of the task's time left
+CHECKLIST = "/tmp/gate/checklist.md"  # those files joined
+AUDIT_FILE = "/tmp/gate/audit.md"  # the worker's audit, one line per HARD item
+CHECKLIST_CHARS = 150_000  # a longer checklist reaches the worker cut short
+LOG_CHARS = 18_000  # one log message holds this much of a checklist or audit
+IDS_SHOWN = 150  # IDs named when the audit is sent back; the rest are counted
+# An item ID as the extractor is asked to write it: a tag, a hyphen, a number.
+ITEM_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-\d+[a-z]?")
+# The checklist is written, and an audit round starts, only with this much of
+# the task's time left.
 GATE_MIN_SEC = int(os.environ.get("GATE_MIN_SEC", "1200"))
-# a review wraps up with this long left, kept for the fix
-FIX_MIN_SEC = int(os.environ.get("FIX_MIN_SEC", "600"))
-SCRATCH = "/tmp/"  # the only place a reviewer's write_file may write
+SCRATCH = "/tmp/"  # the only place the extractor's write_file may write
 
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
@@ -131,14 +130,15 @@ it. When you are done, reply without calling a tool: a short summary of each del
 results."""
 
 EXTRACTOR = """You prepare the acceptance checklist for an engineering task in a Linux container with no internet \
-access. Another engineer does the task. A reviewer will then check the delivered files against your checklist, so it \
-has to be complete and exact. Your tools act in the container, and bash starts in {workdir}. Do not create or change \
-any file outside /tmp.
+access. Another engineer does the task from your checklist and is then audited against it line by line, so it has to \
+be complete and exact. Your tools act in the container, and bash starts in {workdir}. Do not create or change any \
+file outside /tmp.
 
-1. List every file under the task's folders with its size. Sort the files into requirement sources (the task text, \
-instructions, criteria, specifications, codes, standards, procedures, letters, review comments, templates and their \
-notes) and data. Files made during this session, such as scripts, notes and an output folder, are neither: leave them \
-alone.
+1. The task text below is the first requirement source: write its requirements to /tmp/gate/reqs/00_task.md before \
+anything else, in the line format of step 3. Then list every file under the task's folders with its size. Sort the \
+files into requirement sources (the task text, instructions, criteria, specifications, codes, standards, procedures, \
+letters, review comments, templates and their notes) and data. Files made during this session, such as scripts, notes \
+and an output folder, are neither: leave them alone.
 2. Read every requirement source from start to end. Convert PDF, Word and spreadsheet files to text first and page \
 through the whole text. Do not rely on head, tail or a keyword search for a rule document. Note which documents are \
 superseded or void, and which one governs where two disagree.
@@ -154,52 +154,68 @@ requirements has to contain.
 4. Reply without calling a tool: the number of sources you read in full, and the path of every source you did not \
 finish."""
 
-REVIEWER = """You are an independent reviewer of an engineer's finished work on a task in a Linux container with no \
-internet access. You get the task, an acceptance checklist prepared from the task's sources, and the engineer's \
-closing summary. The summary is a set of claims, not evidence. Your tools act in the container, and bash starts in \
-{workdir}. Do not create or change any file outside /tmp.
+LEDGER_NOTE = """
 
-Check the delivered files against the checklist, the HARD items first.
+## Requirements checklist
 
-- For each item, pull the value or the text actually delivered out of the file with a command and compare it with \
-the requirement. A statement in the summary, in a note or in a log is not a check. Write scripts that check many \
-items in one run, and keep a tally of the IDs you have checked.
-- Where an item rests on a calculation, recompute it from the source data.
-- Judge the delivered files. Do not spend steps reading the engineer's scripts.
-- Open a source only to settle a doubt about an item; the checklist already holds the requirements.
-- Look as well for these:
-   - a deliverable that is missing, sits at another path, or is still a placeholder or an earlier version;
-   - a template default, a blank or a bracketed option left in a document;
-   - files that disagree with each other, such as a register or summary that states one value while the design, \
-schedule, drawing or specification holds another;
-   - a problem the engineer found and wrote down but did not fix in the design itself;
-   - a chosen value at the edge of the range the engineer searched, where the sources allow a wider range;
-   - if the task asks for a register or list of the requirements that apply, a HARD checklist item that it does not \
-list.
+An assistant has read the task's requirement sources and listed what they require, one line per requirement:
+ID | where it is stated | the requirement | HARD or SOFT | what in the deliverables shows it
+The list is also in {path}. It can be incomplete or wrong in places, and the sources govern, so read the sources as \
+well. Design so that every HARD item that applies is met. If the task asks for a register or a list of the \
+requirements, build it from this checklist and the sources, and include the rules that carry no number.
 
-Reply with the single word PASS, and nothing else, only if you checked every HARD item and all of them hold. \
-Otherwise reply with a numbered list of the gaps, the most serious first. For each gap give the checklist ID, the \
-requirement and where it comes from, what the delivered file holds (file, place, the value or text you found), and \
-what would close it. Report only gaps you confirmed in the files. End with one line that starts with NOT CHECKED: \
-and lists the IDs of the HARD items you did not get to, or the word none."""
+{checklist}"""
 
-PREVIOUS = """
+AUDIT = """Your answer is not accepted yet. First audit the delivered files against the requirements checklist in \
+{checklist}.
 
-## The previous review
-{verdict}
+Write {audit} with one line for every HARD item of the checklist:
+ID | PASS, FAIL or NA | the value or text you read out of the delivered file for this item, and the file
 
-The engineer has revised the files since then. First confirm in the files that each of these gaps is closed. Then \
-check the items listed as not checked. Then go on with the rest."""
+- Read each delivered value out of the final files with a command now. Do not fill a line from memory or from a check \
+you ran earlier. Write scripts that cover many items in one run.
+- NA is only for an item that cannot apply to these deliverables; say why in the third field.
+- An item about what a register or list has to contain is PASS only if the delivered register holds it.
 
-FIX = """An independent reviewer opened your delivered files and reports the gaps below. Take them one at a time. \
-Check the gap against the source it cites; the reviewer's checklist is in {checklist} if you need the wording of a \
-requirement. If the gap is real, fix the design or the document itself, regenerate every deliverable it affects so \
-that the files agree with each other, and read the final file to confirm the fix. If it is wrong, say why and cite \
-the source. Do not undo anything that already complies, and keep every deliverable at the path and in the format the \
-task asks. The NOT CHECKED line is for the reviewer, not for you. Then reply without calling a tool, with your \
-updated summary.
+Then fix every FAIL in the design or the document itself, regenerate each deliverable it affects so that the files \
+agree with each other, and correct the audit line from the regenerated file. Go on until no line says FAIL.
 
-{gaps}"""
+Check these as well, and fix what you find: each deliverable is at the path and in the format the task asks, and is \
+the final version; no template default, blank or bracketed option is left in a document; no problem you wrote down is \
+left unfixed in the design; no chosen value sits at the edge of the range you searched where the sources allow a \
+wider range.
+
+Then give your final answer again without calling a tool, in the form the task asks for it."""
+
+AUDIT_FREE = """Your answer is not accepted yet. First audit the delivered files against the task and its sources.
+
+Write {audit} with one line for every hard requirement, meaning a limit, a required value, or a rule worded as must, \
+shall, required, not permitted, at least or at most. Go through the task and each rule document clause by clause to \
+list them, and include the rules that carry no number:
+a short ID | PASS, FAIL or NA | the requirement and where it is stated | the value or text you read out of the \
+delivered file for it, and the file
+
+- Read each delivered value out of the final files with a command now. Do not fill a line from memory or from a check \
+you ran earlier. Write scripts that cover many requirements in one run.
+- A requirement about what a register or list has to contain is PASS only if the delivered register holds it.
+
+Then fix every FAIL in the design or the document itself, regenerate each deliverable it affects so that the files \
+agree with each other, and correct the audit line from the regenerated file. Go on until no line says FAIL.
+
+Check these as well, and fix what you find: each deliverable is at the path and in the format the task asks, and is \
+the final version; no template default, blank or bracketed option is left in a document; no problem you wrote down is \
+left unfixed in the design; no chosen value sits at the edge of the range you searched where the sources allow a \
+wider range.
+
+Then give your final answer again without calling a tool, in the form the task asks for it."""
+
+AUDIT_MORE = """The audit is not finished. I read {audit} and compared it with the checklist.
+
+{findings}
+
+Complete the missing lines the same way, reading each delivered value out of the final files with a command, and fix \
+every FAIL in the design or the document itself, then correct its line. Then give your final \
+answer again without calling a tool, in the form the task asks for it."""
 
 
 def tool(name, description, **params):
@@ -304,7 +320,7 @@ async def run_tool(session, fn, scratch_only=False):
     session: Active `taskbridge.Session` connected to the task container.
     fn: Function-call dictionary containing `name` and `arguments`.
     scratch_only: Whether `write_file` is refused outside `SCRATCH`, as it is
-      for a reviewer.
+      for the extractor.
 
   Returns:
     The clipped tool output or error string to send back to the model.
@@ -333,8 +349,8 @@ async def run_tool(session, fn, scratch_only=False):
       path = os.path.normpath(str(args["path"]))
       if scratch_only and not path.startswith(SCRATCH):
         return (
-            f"error: a reviewer writes only under {SCRATCH}; report the gap"
-            " instead of changing the file"
+            f"error: you may write only under {SCRATCH}; leave the task's"
+            " files as they are"
         )
       return (
           f"wrote {await session.write_file(args['path'], args['content'])}"
@@ -518,8 +534,8 @@ async def agent(
     if wrap_up or not message.tool_calls:
       turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
       if message.content:
-        # a fix round, or the request to go on after a cut-off reply, continues
-        # from this answer
+        # an audit round, or the request to go on after a cut-off reply,
+        # continues from this answer
         messages.append(turn)
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
@@ -549,86 +565,216 @@ async def agent(
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
 
 
-def passed(verdict):
-  """Tells whether a reviewer's reply is a pass.
+def fields(line):
+  """Splits a checklist or audit line into its `|`-separated fields.
 
   Args:
-    verdict: The reviewer's reply.
+    line: One line of the file.
 
   Returns:
-    `True` for PASS alone, in any letter case, Markdown emphasis and a full
-    stop aside. A closing line that says nothing was left unchecked does not
-    change that.
+    The fields without the Markdown a model may wrap them in, or `None` when
+    the line does not start with an item ID (a heading, a rule, a blank).
   """
-  body = re.sub(r"(?im)^\W*not checked:\W*none\W*$", "", verdict)
-  return body.strip("*_. \r\n\t").upper() == "PASS"
+  parts = [p.strip(" \t*`_") for p in line.strip().strip("|").split("|")]
+  if len(parts) < 2 or not ITEM_ID.fullmatch(parts[0]):
+    return None
+  return parts
 
 
-def has_gaps(verdict):
-  """Tells whether a reviewer's reply holds a numbered gap.
+def hard_items(checklist):
+  """Returns the IDs of the HARD items of a checklist, in order.
 
-  A reply with only its NOT CHECKED line gives the worker nothing to fix.
+  The HARD or SOFT field is looked for from the right, since a requirement may
+  hold a `|` of its own.
 
   Args:
-    verdict: The reviewer's reply.
+    checklist: The checklist text, one item per line.
 
   Returns:
-    Whether a line of `verdict` starts with a list number.
+    The list of item IDs marked HARD, without repeats.
   """
-  return bool(re.search(r"(?m)^[ \t>*_#]*\d{1,3}[.)]", verdict))
+  ids = []
+  for line in checklist.splitlines():
+    parts = fields(line)
+    if not parts:
+      continue
+    kind = next(
+        (p.upper() for p in reversed(parts[1:]) if p.upper() in ("HARD", "SOFT")),
+        "",
+    )
+    if kind == "HARD" and parts[0] not in ids:
+      ids.append(parts[0])
+  return ids
+
+
+def audit_state(audit, hard):
+  """Compares the worker's audit file with the checklist.
+
+  Args:
+    audit: The audit text, one `ID | verdict | delivered` line per item.
+    hard: The IDs of the checklist's HARD items.
+
+  Returns:
+    A tuple of the HARD IDs that have no audit line, and the IDs whose line
+    says FAIL.
+  """
+  verdicts = {}
+  for line in audit.splitlines():
+    parts = fields(line)
+    if parts:
+      verdicts[parts[0].upper()] = parts[1].upper()
+  missing = [i for i in hard if i.upper() not in verdicts]
+  failed = [i for i, v in verdicts.items() if v.startswith("FAIL")]
+  return missing, failed
+
+
+def named(ids):
+  """Lists IDs for a message, naming at most `IDS_SHOWN` of them.
+
+  Args:
+    ids: The item IDs.
+
+  Returns:
+    The IDs joined by commas, with a count of the ones left out.
+  """
+  shown = ", ".join(ids[:IDS_SHOWN])
+  rest = len(ids) - IDS_SHOWN
+  return f"{shown}, and {rest} more" if rest > 0 else shown
+
+
+async def log_long(session, label, text):
+  """Logs a long text in parts, so a run's record holds all of it.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    label: What the text is, for the start of each log message.
+    text: The text to log.
+  """
+  parts = [text[i : i + LOG_CHARS] for i in range(0, len(text), LOG_CHARS)]
+  for n, part in enumerate(parts, 1):
+    await session.log(f"gate: {label}, part {n} of {len(parts)}:\n{part}")
+
+
+async def read_text(session, path):
+  """Reads a text file in the task container.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    path: Absolute path of the file.
+
+  Returns:
+    The file's text, or `""` if it cannot be read.
+  """
+  try:
+    return (await session.read_file(path)).decode("utf-8", "replace")
+  except taskbridge.TaskError:
+    return ""
 
 
 async def extract(session, task):
-  """Has an extractor write the acceptance checklist and returns it.
+  """Has an extractor write the requirements checklist and returns it.
 
   The extractor writes one file per requirement source under `REQS`, so a
   checklist cut short by the step cap still holds every source it finished.
-  The files are joined into `CHECKLIST` for the fix rounds.
+  The files are joined into `CHECKLIST`, which the worker's prompts name.
 
   Args:
     session: Active `taskbridge.Session` for the task.
     task: The task instruction.
 
   Returns:
-    The checklist for the reviewer's prompt, followed by the extractor's note
-    on the sources it did not finish.
+    The checklist text, or `""` if none was written.
   """
   await session.log("gate: checklist starts")
   note = await agent(
       session,
       conversation(EXTRACTOR, session, f"## Task\n{task}"),
-      FIX_MIN_SEC,
+      WRAP_UP_SEC,
       stop=EXTRACT_OVER,
       max_steps=EXTRACT_STEPS,
       scratch_only=True,
   )
-  text = ""
   try:
     await session.exec(
         f"mkdir -p {REQS} && cat {REQS}/*.md > {CHECKLIST} 2>/dev/null; true"
     )
-    text = (await session.read_file(CHECKLIST)).decode("utf-8", "replace")
   except taskbridge.TaskError as exc:
-    await session.log(f"gate: no checklist file ({exc})")
+    await session.log(f"gate: the checklist files could not be joined ({exc})")
+  text = await read_text(session, CHECKLIST)
   await session.log(
       f"gate: checklist has {len(text.splitlines())} lines,"
-      f" {len(text)} characters; the extractor's note: {note[:2000]}"
+      f" {len(hard_items(text))} HARD items, {len(text)} characters; the"
+      f" extractor's note: {note[:2000]}"
   )
-  if len(text) > CHECKLIST_CHARS:
-    text = (
-        f"{text[:CHECKLIST_CHARS]}\n[... cut here; the whole checklist is in"
-        f" {CHECKLIST}]"
+  await log_long(session, "checklist", text)
+  return text
+
+
+async def audit(session, work, hard):
+  """Sends the worker back to audit its deliverables, for up to `GATE_ROUNDS`.
+
+  The first round asks for the audit file. After each round the harness reads
+  the file itself: the worker saying it is done is not taken for the count.
+  With a checklist, a later round names the HARD items that still have no line
+  and the lines that still say FAIL. Without one there is nothing to compare
+  the file with, so there is one round.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    work: The worker's conversation, continued in place.
+    hard: The IDs of the checklist's HARD items; empty without a checklist.
+
+  Returns:
+    The worker's latest summary, or `""` if no round produced one.
+  """
+  summary = ""
+  ask = (
+      AUDIT.format(checklist=CHECKLIST, audit=AUDIT_FILE)
+      if hard
+      else AUDIT_FREE.format(audit=AUDIT_FILE)
+  )
+  for n in range(1, GATE_ROUNDS + 1):
+    left = session.time_left()
+    if left is not None and left < GATE_MIN_SEC:
+      await session.log(f"gate: no audit round {n}, {left:.0f} s left")
+      break
+    await session.log(f"gate: audit {n} starts")
+    work.append({"role": "user", "content": ask})
+    summary = (
+        await agent(
+            session,
+            work,
+            WRAP_UP_SEC,
+            stop=STEP_OVER,
+            final=True,
+            max_steps=AUDIT_STEPS,
+        )
+        or summary
     )
-  if not text.strip():
-    text = (
-        "(No checklist was written. Take the requirements from the task and"
-        " its sources yourself.)"
+    text = await read_text(session, AUDIT_FILE)
+    missing, failed = audit_state(text, hard)
+    await session.log(
+        f"gate: audit {n} done: {len(text.splitlines())} lines,"
+        f" {len(hard) - len(missing)} of {len(hard)} HARD items have a line,"
+        f" {len(failed)} FAIL"
     )
-  return f"{text}\n\n## The extractor's note\n{note}" if note else text
+    await log_long(session, f"audit {n}", text)
+    if not hard or not (missing or failed):
+      break
+    findings = []
+    if missing:
+      findings.append(
+          f"{len(missing)} HARD items of the checklist have no line:"
+          f" {named(missing)}."
+      )
+    if failed:
+      findings.append(f"{len(failed)} lines still say FAIL: {named(failed)}.")
+    ask = AUDIT_MORE.format(audit=AUDIT_FILE, findings="\n".join(findings))
+  return summary
 
 
 async def solve(session):
-  """Runs the worker, then the acceptance gate, on `session`.
+  """Runs the checklist, the worker and the audit on `session`.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -637,57 +783,22 @@ async def solve(session):
     The worker's latest summary.
   """
   task = session.instruction
-  work = conversation(SYSTEM, session, task)
+  left = session.time_left()
+  roomy = left is None or left >= GATE_MIN_SEC  # a short task gets neither
+  checklist = await extract(session, task) if LEDGER and roomy else ""
+  hard = hard_items(checklist)
+  brief = task
+  if checklist.strip():
+    if len(checklist) > CHECKLIST_CHARS:
+      checklist = (
+          f"{checklist[:CHECKLIST_CHARS]}\n[... cut here; the whole list is in"
+          f" {CHECKLIST}]"
+      )
+    brief += LEDGER_NOTE.format(path=CHECKLIST, checklist=checklist)
+  work = conversation(SYSTEM, session, brief)
   summary = await agent(session, work, WRAP_UP_SEC, final=True)
-  checklist, verdict = None, ""
-  for n in range(1, GATE_ROUNDS + 1):
-    left = session.time_left()
-    if left is not None and left < GATE_MIN_SEC:
-      await session.log(f"gate: no round {n}, {left:.0f} s left")
-      break
-    if checklist is None:
-      checklist = await extract(session, task)
-    await session.log(f"gate: review {n} starts")
-    brief = (
-        f"## Task\n{task}\n\n## The acceptance checklist\n{checklist}\n\n## The"
-        f" engineer's summary\n{summary}"
-    )
-    if verdict:
-      brief += PREVIOUS.format(verdict=verdict)
-    verdict = await agent(
-        session,
-        conversation(REVIEWER, session, brief),
-        FIX_MIN_SEC,
-        stop=REVIEW_OVER,
-        max_steps=REVIEW_STEPS,
-        scratch_only=True,
-    )
-    await session.log(f"gate: review {n} verdict: {verdict[:12000]}")
-    left = session.time_left()
-    if (
-        passed(verdict)
-        or not verdict.strip()
-        or (left is not None and left < FIX_MIN_SEC)
-    ):
-      break
-    if not has_gaps(verdict):  # only unchecked items: the next review goes on
-      continue
-    await session.log(f"gate: fix {n} starts")
-    work.append({
-        "role": "user",
-        "content": FIX.format(checklist=CHECKLIST, gaps=verdict),
-    })
-    summary = (
-        await agent(
-            session,
-            work,
-            WRAP_UP_SEC,
-            stop=STEP_OVER,
-            final=True,
-            max_steps=FIX_STEPS,
-        )
-        or summary
-    )
+  if GATE_ROUNDS > 0 and roomy:
+    summary = await audit(session, work, hard) or summary
   return summary or session.final_message
 
 
