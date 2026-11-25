@@ -171,9 +171,14 @@ LEDGER_NOTE = """
 
 An assistant has read the task's requirement sources and listed what they require, one line per requirement:
 ID | where it is stated | the requirement | HARD or SOFT | what in the deliverables shows it
-The list is also in {path}. It can be incomplete or wrong in places, and the sources govern, so read the sources as \
-well. Design so that every HARD item that applies is met. If the task asks for a register or a list of the \
-requirements, build it from this checklist and the sources, and include the rules that carry no number.
+The list is also in {path}. It is a working aid for you, not a deliverable: it can be incomplete or wrong in places, \
+and the sources govern, so read the sources as well. Design so that every HARD item that applies is met.
+
+Do not copy the checklist, its IDs or its wording into a deliverable. Where the task asks for a register or a list of \
+requirements, follow the task's own definition of it: which requirements belong in it, its columns, its IDs, and how \
+a document, clause and value are cited. Fill each row from the source document itself, with the governing value and \
+the items it applies to, as the task asks. Use the checklist only to find requirements you would otherwise miss, \
+including rules that carry no number, and add those that the task's definition covers.
 
 {checklist}"""
 

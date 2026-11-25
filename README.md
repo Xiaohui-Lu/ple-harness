@@ -15,7 +15,9 @@ its own reads every requirement source of the task from start to end and
 writes a checklist under `/tmp/gate/reqs/`, one file per source and one line
 per requirement: an ID, where it is stated, the requirement with its value,
 `HARD` or `SOFT`, and what in the deliverables shows it. It can write only
-under `/tmp`. The harness joins the files and logs the checklist.
+under `/tmp`. The harness joins the files, logs the checklist, and gives it to
+the worker as a list to find missed requirements with, not to copy into a
+deliverable.
 
 **The worker.** `agent()` sends a system prompt, the task instruction with the
 checklist, and three tools (`bash`, `read_file`, `write_file`). Each tool call
@@ -50,19 +52,32 @@ rows. Four versions of a check before finishing were measured on one task,
 | The checklist before the work, then a self-audit the harness counts | 0.372 | 0 | $2.38 |
 | The same, and audit evidence must come from the file the checklist names | 0.413 | 0 | $4.20 |
 
-What held up is the checklist. The extractor reads all 12 sources of that task
-in full and lists about 200 requirements for $0.55, and with the list in its
-task message the worker registered every hard rule in both runs that had it,
-which no run without it did.
-
 What did not hold up is the check. The reviewer spent its turns re-reading the
 sources and answered `PASS` when they ran out. The self-audit is cheaper and
 the harness can count its lines, but the model marks its own design as
 compliant: asked for evidence it first cited the register, and once the
 harness sent those lines back it restated the conclusion without numbers. No
 version caught one of the three design constraints the grader fails. So the
-checklist is on and the audit is off by default; it stays in the code as a
-switch for a stronger model.
+audit is off by default; it stays in the code as a switch for a stronger model.
+
+What held up is the checklist, once the worker is told how to use it. The
+extractor reads every requirement source in full, for $0.55 on the 12 sources
+of `frame-extension-method`. The first wording told the worker to build any
+register from the checklist. On `division-26-specifications` it copied all 460
+lines into the register, and the register's recall of the hard rules fell from
+0.35 to 0.06. The wording now says the checklist is a working aid that never
+goes into a deliverable, and that a register follows the task's own
+definition. With that wording:
+
+| Task | Plain loop | With the checklist |
+|---|---|---|
+| `division-26-specifications` | 0.169; register recall of hard rules 0.35; $4.96 | 0.204; 0.71; $5.25 |
+| `frame-extension-method` | 0.360; one hard rule not registered; $1.56 | 0.439; none missing; $1.99 |
+
+On `frame-extension-method` the gain comes from the register. The plain loop's
+design met every hard constraint in 4 of the 31 scenarios, but the one rule it
+left out of the register capped each of those at 0.25. Each configuration has
+run once so far, and single scores vary a lot between runs.
 
 ## Settings
 
