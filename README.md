@@ -1,47 +1,69 @@
-# minimal: a short tool-calling loop on Gemini 3.8 Flash
+# pleharness
 
-The smallest complete harness in this repository (under 250 lines of code in
-`serve.py`, built on `taskbridge.py`) and the easiest starting point for a
-custom agent. It calls the Google-sponsored `google-cloud/gemini-3.8-flash`
-model, so it needs no API key.
+An agent harness for the Kaggle competition
+[Agent Harness on Physical-Engineering's Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
+It started as the kit's `minimal` sample, a single tool-calling loop, and is
+being extended one measured change at a time. It runs on the Google-sponsored
+`google-cloud/gemini-3.8-flash` model, so it needs no API key.
 
 ## How it works
 
-`solve(session)` in `serve.py` implements the entire agent loop:
+`solve(session)` in `serve.py` runs two stages.
 
-1. Sends a concise system prompt, the task instruction, and three tools (`bash`, `read_file`, and `write_file`).
-2. Executes each tool call inside the task container via `session.exec`,
-   `session.read_file`, or `session.write_file`, and returns the output to the
-   model along with the remaining task time in minutes.
-3. When the model responds without calling a tool, that response becomes
-   `final_message`. If a response is empty or truncated at the token limit, the
-   loop nudges the model to continue (up to `MAX_NUDGES = 3` times) and
-   concatenates truncated replies.
-4. Four minutes before the task deadline (`WRAP_UP_SEC`), any in-flight model call is cancelled and the model is asked for its final summary with `tool_choice="none"`.
-5. Transient API failures (`429`, `5xx`, or dropped connections) are logged and retried with backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up deadline) without polluting the conversation history. If the endpoint returns a `400` context-length error, the older half of long tool outputs is trimmed to the first 1,000 characters (`CUT_KEEP`) and the call is retried.
+**The worker.** `agent()` sends a system prompt, the task instruction, and
+three tools (`bash`, `read_file`, `write_file`). Each tool call runs in the
+task container and its result goes back to the model with the remaining task
+time, until the model answers without calling a tool.
 
-Every non-empty text response updates `session.final_message` so `taskbridge`
-still sends the latest summary if the task is cancelled. Token usage is reported
-after each call via `session.usage`. Assistant messages are appended via
-`model_dump()` so provider-specific fields (like Gemini's thought signatures)
-are preserved across turns.
+**The acceptance gate.** That answer is not accepted as it stands. In the
+baseline runs the loop stopped after a fraction of the time limit, with checks
+that looked at file formats and not at the delivered values. So the gate does
+the check from outside the worker's conversation:
+
+1. A reviewer starts a fresh conversation that holds only the task and the
+   worker's summary. It lists the requirements from the task and its source
+   documents, opens the delivered files, pulls the delivered values out with
+   commands, and recomputes the key numbers. Its `write_file` works only under
+   `/tmp`.
+2. It replies `PASS` or a numbered list of gaps, each with the source of the
+   requirement and what the delivered file holds.
+3. The gaps go back to the worker, which checks each one against its source,
+   fixes the design or document, regenerates the affected deliverables, and
+   answers again.
+
+This repeats for up to `GATE_ROUNDS` rounds while time remains. A review and a
+fix each have a cap on tool-calling turns, because every fix turn re-reads the
+worker's whole conversation.
+
+The rest is the `minimal` sample's loop: a reply cut off at the output limit is
+continued, transient API failures are retried with backoff, old tool results
+are trimmed when the endpoint reports a full context, and four minutes before
+the deadline the model is asked for its summary.
+
+## Settings
+
+Set these under `env:` in `submission.yaml`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GATE_ROUNDS` | `2` | Review-and-fix rounds. `0` gives the plain loop, for comparison runs. |
+| `REVIEW_STEPS` | `50` | Tool-calling turns one review may take |
+| `FIX_STEPS` | `60` | Tool-calling turns one fix may take |
+| `GATE_MIN_SEC` | `1200` | A round starts only with this much task time left |
+| `FIX_MIN_SEC` | `600` | A review wraps up with this much time left, kept for the fix |
+| `MAX_OUTPUT_TOKENS` | `32000` | Lower it for a model with a small context window |
+| `REASONING_EFFORT` | the model's highest | Overrides the reasoning level |
+
+## Files
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Agent loop and tool definitions |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
+| `serve.py` | The worker loop, the acceptance gate, and the tool definitions |
+| `taskbridge.py` | Serve protocol implementation, unchanged from the kit |
 | `requirements.txt` | Pinned `openai` and `websockets` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |
 
-## Customizing
+## License
 
-Because the OpenAI SDK reads `OPENAI_BASE_URL` and `OPENAI_API_KEY` (which the evaluator sets for every model), you can switch to any model in [`docs/models.md`](../../docs/models.md) just by changing `model_api` in `submission.yaml`.
-
-- For models with smaller context windows, set a lower `MAX_OUTPUT_TOKENS` (default `32000`) under `env:` in `submission.yaml`.
-- To try it locally without a Google Cloud project for `kit/model_proxy`, set
-  `model_api: gemini/gemini-3.8-flash` and put `GEMINI_API_KEY` in your
-  environment or `--env-file`. That entry runs locally only; submit it with a
-  `google-cloud/<id>` model.
-- Always generate your `artifacts/` with the same `model_api` you submit.
-
-To keep the code minimal, this starter omits task MCP tools (so `kit check` prints a warning at the `mcp` stage), streaming, and compaction into notes (it only cuts old tool results once the context is full). See [`custom-openai`](../custom-openai/) for a full harness with those features, or [`plan-verify`](../plan-verify/) for a multi-role planner/worker/verifier loop built on `minimal`.
+Apache-2.0. `serve.py` and `taskbridge.py` derive from the samples in
+[google-research/ple](https://github.com/google-research/ple).

@@ -11,12 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Modified by Xiaohui Lu, 2026: the loop of the `minimal` sample became
+# `agent()`, and `solve()` gained the acceptance gate (the reviewer and the
+# fix rounds).
 
-"""A minimal harness: one model, three tools, one loop.
+"""A tool-calling loop that has its work reviewed before it finishes.
 
-The model gets the task and three tools that act in the task container. Each
+The worker gets the task and three tools that act in the task container. Each
 tool call runs there and its result goes back to the model, until the model
-answers without calling a tool. That answer is the final message.
+answers without calling a tool.
+
+That answer is not accepted as it stands. A reviewer with a fresh conversation,
+holding only the task and the worker's summary, opens the delivered files and
+checks them against the task and its source documents. The gaps it confirms go
+back to the worker, which fixes them and answers again. This repeats for up to
+`GATE_ROUNDS` rounds while time remains; `GATE_ROUNDS=0` is the plain loop.
 """
 
 import asyncio
@@ -40,6 +50,11 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is almost up. Stop and reply with your summary.",
 }
+# what a reviewer or a fix round is told when its time or its steps run out
+STEP_OVER = {
+    "role": "user",
+    "content": "This step is over. Stop and reply with your answer now.",
+}
 RESULT_CHARS = 20_000  # a longer tool result loses its middle
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
@@ -62,6 +77,18 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # providers cache automatically without markers.
 CACHE_MARK = "claude" in MODEL.lower()
 
+# The acceptance gate. Each round is one review and, if it names gaps, one fix.
+GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "2"))
+# Tool-calling turns a review and a fix may take. The worker's conversation is
+# long by then, so every fix turn re-reads all of it: the caps bound the cost.
+REVIEW_STEPS = int(os.environ.get("REVIEW_STEPS", "50"))
+FIX_STEPS = int(os.environ.get("FIX_STEPS", "60"))
+# a round starts only with this much of the task's time left
+GATE_MIN_SEC = int(os.environ.get("GATE_MIN_SEC", "1200"))
+# a review wraps up with this long left, kept for the fix
+FIX_MIN_SEC = int(os.environ.get("FIX_MIN_SEC", "600"))
+SCRATCH = "/tmp/"  # the only place a reviewer's write_file may write
+
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
 # calls are non-streaming, a max-effort response can take over 15 minutes
@@ -74,6 +101,43 @@ act inside it, and bash starts in {workdir}. Read the task and the files it poin
 code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
 results."""
+
+REVIEWER = """You are an independent reviewer of an engineer's finished work on a task in a Linux container with no \
+internet access. You get the task and the engineer's closing summary. The summary is a set of claims, not evidence. \
+Your tools act in the container, and bash starts in {workdir}. Do not create or change any file outside /tmp.
+
+Work in this order.
+
+1. From the task text and the source documents it names, list what the deliverables must satisfy: each deliverable's \
+path, name and format; every part the task asks for; and every hard requirement, meaning a limit, a required value, \
+or a rule worded as must, shall, required, not permitted, at least or at most. Take the requirements from the sources \
+themselves, not from the summary.
+2. Open the delivered files. For each requirement, pull the value or the text actually delivered out of the file with \
+a command and compare it with the requirement. A statement in the summary, in a note or in a log is not a check.
+3. Recompute the key numbers yourself from the source data, with code.
+4. Look in particular for these:
+   - a deliverable that is missing, sits at another path, or is still a placeholder or an earlier version;
+   - a template default, a blank or a bracketed option left in a document;
+   - files that disagree with each other, such as a register, checklist or summary that states one value while the \
+design, schedule, drawing or specification holds another;
+   - a problem the engineer found and wrote down but did not fix in the design itself;
+   - a chosen value at the edge of the range the engineer searched, where the sources allow a wider range;
+   - a requirement the deliverables never address;
+   - if the task asks for a register or list of the requirements that apply, a requirement in the sources that it \
+does not list.
+
+Reply with the single word PASS, and nothing else, only if every check holds. Otherwise reply with a numbered list of \
+the gaps, the most serious first. For each gap give the requirement and where it comes from (file and clause or \
+line), what the delivered file holds (file, place, the value or text you found), and what would close it. Report only \
+gaps you confirmed in the files."""
+
+FIX = """An independent reviewer opened your delivered files and reports the gaps below. Take them one at a time. \
+Check the gap against the source it cites. If it is real, fix the design or the document itself, regenerate every \
+deliverable it affects so that the files agree with each other, and read the final file to confirm the fix. If it is \
+wrong, say why and cite the source. Do not undo anything that already complies, and keep every deliverable at the \
+path and in the format the task asks. Then reply without calling a tool, with your updated summary.
+
+{gaps}"""
 
 
 def tool(name, description, **params):
@@ -167,7 +231,7 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+async def run_tool(session, fn, scratch_only=False):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -177,6 +241,8 @@ async def run_tool(session, fn):
   Args:
     session: Active `taskbridge.Session` connected to the task container.
     fn: Function-call dictionary containing `name` and `arguments`.
+    scratch_only: Whether `write_file` is refused outside `SCRATCH`, as it is
+      for a reviewer.
 
   Returns:
     The clipped tool output or error string to send back to the model.
@@ -202,6 +268,12 @@ async def run_tool(session, fn):
           (await session.read_file(args["path"])).decode("utf-8", "replace")
       )
     if name == "write_file":
+      path = os.path.normpath(str(args["path"]))
+      if scratch_only and not path.startswith(SCRATCH):
+        return (
+            f"error: a reviewer writes only under {SCRATCH}; report the gap"
+            " instead of changing the file"
+        )
       return (
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
@@ -279,27 +351,68 @@ async def shorten(session, messages):
   return True
 
 
-async def solve(session):
-  """Runs the minimal tool-calling loop on `session` until completion.
+def conversation(system, session, prompt):
+  """Creates the initial `[system, user]` message list for a role.
+
+  Args:
+    system: System prompt template containing `{workdir}`.
+    session: Active `taskbridge.Session` providing `workdir`.
+    prompt: Initial user message content.
+
+  Returns:
+    A two-element list of OpenAI chat message dictionaries.
+  """
+  return [
+      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {"role": "user", "content": prompt},
+  ]
+
+
+async def agent(
+    session,
+    messages,
+    until,
+    stop=WRAP_UP,
+    final=False,
+    max_steps=None,
+    scratch_only=False,
+):
+  """Runs the tool-calling loop on `messages` until the model answers.
+
+  The model is told to stop and answer once fewer than `until` seconds remain
+  on the task clock, or once it has taken `max_steps` tool-calling turns. Its
+  answer is appended to `messages`, so a later request continues from it.
 
   Args:
     session: Active `taskbridge.Session` for the task.
+    messages: Mutable conversation history list.
+    until: Remaining task time (in seconds) at which this step wraps up.
+    stop: The message that asks the model to stop and answer.
+    final: Whether each non-empty response becomes `session.final_message`.
+    max_steps: Tool-calling turns this step may take, or `None` for no cap.
+    scratch_only: Whether `write_file` is limited to `SCRATCH`.
 
   Returns:
-    The final summary message from the model.
+    The answer this step ended with, or `""` if it gave none.
   """
-  messages = [
-      {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
-      {"role": "user", "content": session.instruction},
-  ]
   # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  nudges, head, waits, steps = 0, "", iter(RETRY_WAITS), 0
   while True:
     left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < WRAP_UP_SEC
-    if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
-      messages.append(dict(WRAP_UP))
-    try:  # a call still running when the wrap-up starts is stopped
+    out_of_time = left is not None and left < until
+    wrap_up = out_of_time or (max_steps is not None and steps >= max_steps)
+    if wrap_up and messages[-1:] != [stop]:  # asked once, also on a retry
+      messages.append(dict(stop))
+    # A call still running when the time-based wrap-up starts is stopped. The
+    # answer to a wrap-up gets the rest of this step's time, and at least
+    # WRAP_UP_SEC of what the task has left.
+    if left is None:
+      timeout = None
+    elif wrap_up:
+      timeout = max(min(left, WRAP_UP_SEC), left - until)
+    else:
+      timeout = left - until
+    try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
               model=MODEL,
@@ -309,12 +422,14 @@ async def solve(session):
               reasoning_effort=EFFORT,
               max_completion_tokens=MAX_OUTPUT_TOKENS,
           ),
-          None if left is None or wrap_up else left - WRAP_UP_SEC,
+          timeout,
       )
     except asyncio.TimeoutError:
+      if wrap_up:
+        return head
       continue
     except openai.APIError as exc:
-      if await recover(session, messages, exc, waits, WRAP_UP_SEC):
+      if await recover(session, messages, exc, waits, until):
         continue
       raise
     waits = iter(RETRY_WAITS)
@@ -331,7 +446,7 @@ async def solve(session):
         reply.choices[0].finish_reason == "length",
     )
     text = head + (message.content or "")
-    if text:
+    if final and text:
       # what taskbridge sends if the time runs out first
       session.final_message = text
     # Send the message back as the endpoint returned it: Gemini refuses a tool
@@ -339,11 +454,14 @@ async def solve(session):
     # endpoint's own fields.
     turn = message.model_dump(exclude_none=True)
     if wrap_up or not message.tool_calls:
-      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
-        return session.final_message
-      nudges, head = nudges + 1, text
-      if message.content:  # cut off at the output limit
+      turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
+      if message.content:
+        # a fix round, or the request to go on after a cut-off reply, continues
+        # from this answer
         messages.append(turn)
+      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
+        return text
+      nudges, head = nudges + 1, text
       messages.append({
           "role": "user",
           "content": (
@@ -353,13 +471,13 @@ async def solve(session):
           ),
       })
       continue
-    nudges, head = 0, ""
+    nudges, head, steps = 0, "", steps + 1
     messages.append(turn)
     for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(session, call["function"], scratch_only)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -367,6 +485,69 @@ async def solve(session):
       messages[-1][
           "content"
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+
+
+def passed(verdict):
+  """Tells whether a reviewer's reply names no gaps.
+
+  Args:
+    verdict: The reviewer's reply.
+
+  Returns:
+    `True` for PASS alone in any letter case (Markdown emphasis and a full stop
+    aside) and for an empty reply.
+  """
+  return verdict.strip("*_. \r\n\t").upper() in ("", "PASS")
+
+
+async def solve(session):
+  """Runs the worker, then the acceptance gate, on `session`.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    The worker's latest summary.
+  """
+  task = session.instruction
+  work = conversation(SYSTEM, session, task)
+  summary = await agent(session, work, WRAP_UP_SEC, final=True)
+  for n in range(1, GATE_ROUNDS + 1):
+    left = session.time_left()
+    if left is not None and left < GATE_MIN_SEC:
+      await session.log(f"gate: no round {n}, {left:.0f} s left")
+      break
+    await session.log(f"gate: review {n} starts")
+    verdict = await agent(
+        session,
+        conversation(
+            REVIEWER,
+            session,
+            f"## Task\n{task}\n\n## The engineer's summary\n{summary}",
+        ),
+        FIX_MIN_SEC,
+        stop=STEP_OVER,
+        max_steps=REVIEW_STEPS,
+        scratch_only=True,
+    )
+    await session.log(f"gate: review {n} verdict: {verdict[:12000]}")
+    left = session.time_left()
+    if passed(verdict) or (left is not None and left < FIX_MIN_SEC):
+      break
+    await session.log(f"gate: fix {n} starts")
+    work.append({"role": "user", "content": FIX.format(gaps=verdict)})
+    summary = (
+        await agent(
+            session,
+            work,
+            WRAP_UP_SEC,
+            stop=STEP_OVER,
+            final=True,
+            max_steps=FIX_STEPS,
+        )
+        or summary
+    )
+  return summary or session.final_message
 
 
 if __name__ == "__main__":
