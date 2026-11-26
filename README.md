@@ -67,17 +67,34 @@ register from the checklist. On `division-26-specifications` it copied all 460
 lines into the register, and the register's recall of the hard rules fell from
 0.35 to 0.06. The wording now says the checklist is a working aid that never
 goes into a deliverable, and that a register follows the task's own
-definition. With that wording:
+definition. With that wording, on the eight development tasks that have a
+plain-loop run (one run each, two for `division-26-specifications`):
 
 | Task | Plain loop | With the checklist |
 |---|---|---|
-| `division-26-specifications` | 0.169; register recall of hard rules 0.35; $4.96 | 0.204; 0.71; $5.25 |
-| `frame-extension-method` | 0.360; one hard rule not registered; $1.56 | 0.439; none missing; $1.99 |
+| `data-center-site-model` | 1.000; $1.52 | 1.000; $2.23 |
+| `heat-rejection-life-cycle-cost` | 0.690; $4.34 | 0.995; $9.28 |
+| `frame-extension-method` | 0.360; $1.56 | 0.439; $1.99 |
+| `mv-conveyance-study` | 0.259; $3.94 | 0.283; $6.10 |
+| `eor-review-corrections` (local judge) | 0.230; $3.78 | 0.255; $5.35 |
+| `division-26-specifications` | 0.169; $4.96 | 0.204 and 0.186; $5.25 and $4.33 |
+| `wind-diaphragm-shear` | 0.183; $2.70 | 0.173; $4.58 |
+| `data-hall-mep-routing` | 0.000; $7.48 | 0.000; $13.79 |
+| Mean | 0.361; $3.79 | 0.418; $6.01 |
 
-On `frame-extension-method` the gain comes from the register. The plain loop's
-design met every hard constraint in 4 of the 31 scenarios, but the one rule it
-left out of the register capped each of those at 0.25. Each configuration has
-run once so far, and single scores vary a lot between runs.
+Most of the gain is in the register. Recall of the hard rules rose on four of
+the five tasks where the grader reports it (0.35 to 0.71 and 0.65 on
+`division-26-specifications`; complete on `frame-extension-method`, where the
+one rule the plain loop left out had capped 4 fully compliant scenarios at
+0.25 each). On `wind-diaphragm-shear` it got worse: the worker copied the
+checklist's way of citing a source, and 17 rows cite clauses the grader cannot
+find in the document. Over half of the mean gain is `heat-rejection-life-cycle-cost`
+alone, where the same loop has also scored 0.379, so it is not good evidence.
+
+The cost rose 59%, much more than the checklist itself ($0.5 to $0.9 a task).
+The worker took more steps on all eight tasks (170 to 235 on average), and
+every step resends the whole history, so the last calls carry 460,000 to
+700,000 tokens. That is the next thing to fix.
 
 ## Settings
 
