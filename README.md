@@ -164,10 +164,38 @@ The drawings are now read right: the connectivity gate passed for the first
 time. The task still scores 0 because of 33 hard clashes: 31 where segments of
 one service run into each other at a junction, by up to 342 mm, and 2 where a
 sprinkler head sits in a column. The worker ran its own clash test on the final
-model and it reported none; why it missed them is not traced. On a task
+model and it reported none: the test built a new, empty geometry tree and never
+put the model's elements into it, so it could not report anything. On a task
 that needs no pictures the tool was not used and cost nothing; the lower
 score is within what that task varies from run to run (0.164 to 0.221 over
 five runs of near-identical harnesses).
+
+**A check that cannot fail.** Two lines went into the worker's system prompt
+after that run. One: when a check the worker wrote reports no problem, it first
+runs the check on a copy it broke on purpose and confirms that the fault is
+reported. The other: it works only from the task's own files and does not
+search the machine for graders, tests or reference answers. The worker had run
+`find / -name "*grader*"` in that run; the task container holds nothing of the
+kind, but it should not look.
+
+| Task | Before | With the two lines |
+|---|---|---|
+| `data-hall-mep-routing` | 0.000; 254 steps; $3.84; 33 clashes | 0.585; 283 steps; $6.65; no clashes |
+| `frame-extension-method` | 0.439; 136 steps; $1.99 | 0.372; 143 steps; $2.25 |
+
+On `data-hall-mep-routing` the worker's clash test now held all 279 elements.
+It found 8 clashes in its own model and fixed them, then moved a column into a
+rack and confirmed that the test reported it. It tried two more of its checks
+on broken input the same way, and found on the way that one of its scripts
+read coordinates from a geometry object that had already been freed. This is
+one run, and the clash test was built right before it was tried on the broken
+copy, so not all of the gain is the prompt's. `frame-extension-method` did not
+get worse: its pass rates differ from the earlier run in one family, the width
+of the scaffold platform, a design choice that went each way in three of six
+runs of this task; an earlier run with the same choice also scored 0.372. The
+second line did not stop every wide search: in this run the worker saw the
+checklist's working directory under `/tmp` and ran one `find /` over file
+names like it. It did not look for graders.
 
 ## Settings
 
