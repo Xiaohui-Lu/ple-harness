@@ -13,7 +13,8 @@
 # limitations under the License.
 #
 # Modified by Xiaohui Lu, 2026: the loop of the `minimal` sample became
-# `agent()`; the requirements checklist and the audit against it are new.
+# `agent()`; the requirements checklist, the audit against it and the
+# compaction into notes are new.
 
 """A tool-calling loop with a requirements checklist and an audit against it.
 
@@ -32,8 +33,14 @@
    them back by ID, with the PASS lines whose evidence names another file than
    the checklist does. Up to `GATE_ROUNDS` rounds. The audit is off by default
    (`GATE_ROUNDS=0`).
+4. Compaction. Each step sends the whole conversation again. Once the worker's
+   prompt passes `COMPACT_AT` tokens, the worker writes its notes to a file and
+   the conversation restarts from the task, the checklist and the notes.
+   Off by default (`COMPACT_AT=0`): a step cost less, but the worker took more
+   steps after each restart.
 
-With both left out this is the `minimal` sample's loop.
+With the checklist and compaction left out this is the `minimal` sample's
+loop.
 """
 
 import asyncio
@@ -127,6 +134,20 @@ FILE_NAME = re.compile(
 GATE_MIN_SEC = int(os.environ.get("GATE_MIN_SEC", "1200"))
 SCRATCH = "/tmp/"  # the only place the extractor's write_file may write
 
+# Once a worker call's prompt passes this many tokens, the worker writes notes
+# and its conversation restarts from the task and the notes. Every step resends
+# the whole conversation, so its cost grows with the square of the steps; on
+# Gemini that includes each earlier step's reasoning, which comes back with the
+# step's thought signature. 0 never compacts.
+COMPACT_AT = int(os.environ.get("COMPACT_AT", "0"))
+# no compaction with less of the task's time left
+COMPACT_MIN_SEC = int(os.environ.get("COMPACT_MIN_SEC", "600"))
+NOTES = "/tmp/work/notes.md"  # the worker's notes
+START_MARK = "/tmp/work/.start"  # touched when the task starts
+NOTES_STEPS = 3  # tool-calling turns the worker has to write its notes
+NOTES_CHARS = 40_000  # longer notes reach the new conversation cut short
+FILES_SHOWN = 200  # changed files listed after a compaction
+
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
 # calls are non-streaming, a max-effort response can take over 15 minutes
@@ -164,6 +185,34 @@ left out or reordered; conditions that apply only to some items; and what a requ
 requirements has to contain.
 4. Reply without calling a tool: the number of sources you read in full, and the path of every source you did not \
 finish."""
+
+NOTES_ASK = """The conversation has grown long, and every step sends all of it again, so the harness will now clear \
+it. You will keep the system prompt, the task (with the checklist, if there is one) and your notes, and nothing else. \
+Your files stay as they are.
+
+In this step, write your working notes to {notes} with write_file, replacing any earlier version. Write them so that \
+you can carry on from them alone:
+- each deliverable: its path, what is done, and what is still provisional or missing
+- your scripts: their paths, what each one does and how to run it, so that you run or edit them instead of writing \
+them again
+- every fact from the sources that you still need: the value with its unit and where it is stated (file, and clause, \
+page, sheet or line), including requirements you have already met
+- the decisions you made and why, and what you tried that did not work
+- what you will do next, in order
+
+Do not call any other tool in this step."""
+
+COMPACTED = """
+
+## Your notes
+
+The conversation was cleared here to save cost. Just before, you wrote the notes below to {notes}. Your files are as \
+you left them. Carry on from where the notes leave off; read a source again only for something the notes do not have.
+
+Files created or changed since the task started:
+{files}
+
+{text}"""
 
 LEDGER_NOTE = """
 
@@ -449,6 +498,44 @@ async def shorten(session, messages):
   return True
 
 
+async def compact(session, messages, brief, tokens):
+  """Restarts the conversation from the task, the notes and the changed files.
+
+  The new conversation has no earlier model turn, so no thought signature or
+  tool call has to be sent back. The task message is rebuilt from `brief`, the
+  task as the role first got it, so later compactions do not stack notes.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    messages: The conversation, replaced in place.
+    brief: The role's first user message.
+    tokens: The prompt size that set off the compaction, for the log.
+  """
+  text = await read_text(session, NOTES)
+  if len(text) > NOTES_CHARS:
+    text = f"{text[:NOTES_CHARS]}\n[... cut here; the whole file is {NOTES}]"
+  try:
+    found = await session.exec(
+        f"find {session.workdir} /tmp -type f -newer {START_MARK}"
+        " -not -path '*/__pycache__/*' -not -path '/tmp/gate/*'"
+        f" -not -path '{NOTES}' 2>/dev/null | sort | head -n {FILES_SHOWN}"
+    )
+    files = found["output"].strip()
+  except taskbridge.TaskError:
+    files = ""
+  cleared = len(messages)
+  messages[1:] = [{
+      "role": "user",
+      "content": brief
+      + COMPACTED.format(notes=NOTES, files=files or "(none found)", text=text),
+  }]
+  await session.log(
+      f"compact: at {tokens} prompt tokens, {cleared} messages cleared; notes"
+      f" {len(text)} characters, {len(files.splitlines())} changed files listed"
+  )
+  await log_long(session, "notes", text, prefix="compact")
+
+
 def conversation(system, session, prompt):
   """Creates the initial `[system, user]` message list for a role.
 
@@ -474,12 +561,21 @@ async def agent(
     final=False,
     max_steps=None,
     scratch_only=False,
+    compact_at=0,
 ):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   The model is told to stop and answer once fewer than `until` seconds remain
   on the task clock, or once it has taken `max_steps` tool-calling turns. Its
   answer is appended to `messages`, so a later request continues from it.
+
+  Once a call's prompt passes `compact_at` tokens, the model is asked to write
+  its notes to `NOTES`; when the file has changed, `compact()` restarts the
+  conversation from the first user message and the notes. The next request
+  waits until the prompt has grown by half of `compact_at` from where it
+  restarted, so notes longer than that cannot set off one compaction after
+  another. If no new notes come within `NOTES_STEPS` turns, the conversation
+  stays and the next request waits for another half of `compact_at`.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -489,12 +585,18 @@ async def agent(
     final: Whether each non-empty response becomes `session.final_message`.
     max_steps: Tool-calling turns this step may take, or `None` for no cap.
     scratch_only: Whether `write_file` is limited to `SCRATCH`.
+    compact_at: Prompt tokens that set off a compaction; 0 never compacts.
 
   Returns:
     The answer this step ended with, or `""` if it gave none.
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits, steps = 0, "", iter(RETRY_WAITS), 0
+  # asked: the step count when notes were asked for, or None; rebase: whether
+  # the next prompt is the first after a compaction
+  brief, tokens, next_at, asked, notes_before, rebase = (
+      messages[1]["content"], 0, compact_at, None, "", False
+  )
   while True:
     left = session.time_left()  # None when the task has no time limit
     out_of_time = left is not None and left < until
@@ -532,6 +634,9 @@ async def agent(
       raise
     waits = iter(RETRY_WAITS)
     if reply.usage:
+      tokens = reply.usage.prompt_tokens or tokens
+      if rebase:  # the next compaction waits for the prompt to grow again
+        next_at, rebase = max(compact_at, tokens + compact_at // 2), False
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await session.usage(
           MODEL,
@@ -553,6 +658,16 @@ async def agent(
     turn = message.model_dump(exclude_none=True)
     if wrap_up or not message.tool_calls:
       turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
+      if asked is not None and not wrap_up and text.strip():
+        # the notes came back as a reply instead of a file
+        if await read_text(session, NOTES) == notes_before:
+          try:
+            await session.write_file(NOTES, text)
+          except taskbridge.TaskError as exc:
+            await session.log(f"compact: the notes could not be written ({exc})")
+        await compact(session, messages, brief, tokens)
+        asked, head, rebase = None, "", True
+        continue
       if message.content:
         # an audit round, or the request to go on after a cut-off reply,
         # continues from this answer
@@ -583,6 +698,23 @@ async def agent(
       messages[-1][
           "content"
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+    if asked is not None:
+      now = await read_text(session, NOTES)
+      if now.strip() and now != notes_before:
+        await compact(session, messages, brief, tokens)
+        asked, rebase = None, True
+      elif steps - asked >= NOTES_STEPS:
+        await session.log("compact: no new notes; the conversation stays")
+        asked, next_at = None, tokens + compact_at // 2
+    elif (
+        compact_at
+        and tokens > next_at
+        and (left is None or left > COMPACT_MIN_SEC)
+    ):
+      notes_before = await read_text(session, NOTES)
+      messages.append({"role": "user", "content": NOTES_ASK.format(notes=NOTES)})
+      asked = steps
+      await session.log(f"compact: notes asked for at {tokens} prompt tokens")
 
 
 def fields(line):
@@ -696,17 +828,18 @@ def named(ids):
   return f"{shown}, and {rest} more" if rest > 0 else shown
 
 
-async def log_long(session, label, text):
+async def log_long(session, label, text, prefix="gate"):
   """Logs a long text in parts, so a run's record holds all of it.
 
   Args:
     session: Active `taskbridge.Session` for the task.
     label: What the text is, for the start of each log message.
     text: The text to log.
+    prefix: The word each log message starts with.
   """
   parts = [text[i : i + LOG_CHARS] for i in range(0, len(text), LOG_CHARS)]
   for n, part in enumerate(parts, 1):
-    await session.log(f"gate: {label}, part {n} of {len(parts)}:\n{part}")
+    await session.log(f"{prefix}: {label}, part {n} of {len(parts)}:\n{part}")
 
 
 async def read_text(session, path):
@@ -848,6 +981,10 @@ async def solve(session):
     The worker's latest summary.
   """
   task = session.instruction
+  try:  # compact() lists the files changed after this mark
+    await session.exec(f"mkdir -p {os.path.dirname(NOTES)} && touch {START_MARK}")
+  except taskbridge.TaskError as exc:
+    await session.log(f"compact: no start mark ({exc})")
   left = session.time_left()
   roomy = left is None or left >= GATE_MIN_SEC  # a short task gets neither
   checklist = await extract(session, task) if LEDGER and roomy else ""
@@ -861,7 +998,9 @@ async def solve(session):
       )
     brief += LEDGER_NOTE.format(path=CHECKLIST, checklist=checklist)
   work = conversation(SYSTEM, session, brief)
-  summary = await agent(session, work, WRAP_UP_SEC, final=True)
+  summary = await agent(
+      session, work, WRAP_UP_SEC, final=True, compact_at=COMPACT_AT
+  )
   if GATE_ROUNDS > 0 and roomy:
     summary = (
         await audit(session, work, hard, evidence_files(checklist)) or summary

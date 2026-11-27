@@ -96,6 +96,28 @@ The worker took more steps on all eight tasks (170 to 235 on average), and
 every step resends the whole history, so the last calls carry 460,000 to
 700,000 tokens. That is the next thing to fix.
 
+**Compaction (off by default).** With `COMPACT_AT` set, once the worker's
+prompt passes that many tokens it writes its notes to a file, and its
+conversation restarts from the task, the checklist and the notes. Replaying
+the eight runs above at 200,000 tokens predicted a 31% lower worker cost, if
+the worker behaved the same. It did not:
+
+| Task | Without | Compaction at 200,000 tokens |
+|---|---|---|
+| `wind-diaphragm-shear` | 0.173; 186 steps; $4.58 | 0.129; 223 steps; $3.39 |
+| `division-26-specifications` | 0.186; 200 steps; $4.33 | 0.205; 684 steps; $10.66 |
+| `mv-conveyance-study` | 0.283; 270 steps; $6.10 | 0.165; 399 steps; $5.75 |
+
+A step cost 28 to 38 percent less, as the replay said, but the worker took more
+steps. After a restart it checked its work again from the start, found small
+things to fix and went on fixing them. On `division-26-specifications` it
+compacted four times before it answered. The lower `mv-conveyance-study`
+score comes from one field: cable sizes written as `500 kcmil AL`, which the
+grader could not match to the cable data, failed four to nine checks on each
+item.
+That may not be the compaction's doing. Compaction stays in the code as a
+switch.
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -107,6 +129,8 @@ Set these under `env:` in `submission.yaml`.
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
 | `AUDIT_STEPS` | `60` | Tool-calling turns one audit round may take |
 | `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |
+| `COMPACT_AT` | `0` | Prompt tokens at which the worker writes notes and its conversation restarts from the task and the notes. `0` never compacts. |
+| `COMPACT_MIN_SEC` | `600` | No compaction with less task time left than this |
 | `MAX_OUTPUT_TOKENS` | `32000` | Lower it for a model with a small context window |
 | `REASONING_EFFORT` | the model's highest | Overrides the reasoning level |
 
