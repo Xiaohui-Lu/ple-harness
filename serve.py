@@ -231,6 +231,24 @@ requirements has to contain.
 4. Reply without calling a tool: the number of sources you read in full, and the path of every source you did not \
 finish."""
 
+# The task's own tools (MCP servers), when it has any: offered as functions up
+# to MCP_DIRECT_CHARS of JSON in all, else listed by name and reached through
+# mcp_find and mcp_call. From the kit's custom-openai sample.
+MCP_DIRECT_CHARS = 40_000
+MAX_TOOLS = 128  # functions one request may offer
+MCP_DIRECT = """
+
+The task also offers its own tools for its project applications (the functions named <server>__<tool>). Some inputs \
+may be only there, and the task may ask for something to be done in an application."""
+MCP_CATALOG = """
+
+The task also offers its own tools for its project applications, listed below by server. Some inputs may be only \
+there, and the task may ask for something to be done in an application. Call mcp_find to see a tool's parameters, \
+then mcp_call to run it.
+{catalog}"""
+MCP_READ_ONLY = """ Read requirement sources in the task's applications too, through these tools, but do not create \
+or change anything there."""
+
 NOTES_ASK = """The conversation has grown long, and every step sends all of it again, so the harness will now clear \
 it. You will keep the system prompt, the task (with the checklist, if there is one) and your notes, and nothing else. \
 Your files stay as they are.
@@ -404,6 +422,218 @@ TOOLS = [
         },
     },
 ]
+
+
+MCP_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_find",
+            "description": (
+                "Show the description and parameters of the task's own tools"
+                " that match a query."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "A tool name, or words for what you need",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call",
+            "description": (
+                "Run one of the task's own tools. `arguments` is a JSON object"
+                " with its parameters, as mcp_find shows them."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "description": "Its listed name"},
+                    "arguments": {
+                        "type": "string",
+                        "description": "The parameters as a JSON object",
+                    },
+                },
+                "required": ["tool", "arguments"],
+            },
+        },
+    },
+]
+
+
+class MCPServer(taskbridge.MCPClient):
+  """One of the task's MCP servers and the tools it lists."""
+
+  def __init__(self, session, spec):
+    super().__init__(session, spec["url"], client="pleharness")
+    self.name = spec["name"]
+    self.tools = []
+
+  async def start(self):
+    """Opens the MCP session and fetches the server's tool list."""
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name, arguments):
+    """Calls tool `name` and returns its result as text.
+
+    Args:
+      name: The tool's name on this server.
+      arguments: Its input arguments.
+
+    Returns:
+      The result's text parts, prefixed with `error: ` if it reports one.
+    """
+    result = await self.call_tool(name, arguments)
+    parts = []
+    content = result.get("content")
+    for item in content if isinstance(content, list) else []:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind in ("resource", "resource_link"):
+        parts.append(json.dumps(item)[:RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+async def connect_mcp(session):
+  """Connects to the task's MCP servers and sets the tools its roles get.
+
+  Sets `session.mcp` (function name to server and tool) and `session.tools`.
+  A small tool set is offered as functions; a larger one is listed by name in
+  the system prompt and reached through mcp_find and mcp_call.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    The system-prompt section on the task's own tools, or `""`.
+  """
+  session.mcp, session.tools = {}, list(TOOLS)
+  for spec in session.mcp_servers:
+    server = MCPServer(session, spec)
+    try:
+      await server.start()
+    except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+      await session.log(f"MCP server {server.name} unavailable: {exc}")
+      continue
+    for t in server.tools:
+      name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")[:60]
+      base, n = name, 1
+      while name in session.mcp:
+        n += 1
+        name = f"{base}_{n}"
+      session.mcp[name] = (server, t)
+    await session.log(f"MCP server {server.name}: {len(server.tools)} tools")
+  if not session.mcp:
+    return ""
+  functions = [
+      {
+          "type": "function",
+          "function": {
+              "name": name,
+              "description": (t.get("description") or t["name"])[:1024],
+              "parameters": {
+                  k: v
+                  for k, v in (t.get("inputSchema") or {}).items()
+                  if k != "$schema"
+              }
+              or {"type": "object", "properties": {}},
+          },
+      }
+      for name, (_, t) in session.mcp.items()
+  ]
+  if (
+      len(json.dumps(functions)) <= MCP_DIRECT_CHARS
+      and len(TOOLS) + len(functions) <= MAX_TOOLS
+  ):
+    session.tools += functions
+    return MCP_DIRECT
+  session.tools += MCP_TOOLS
+  servers = {}
+  for name, (server, _) in session.mcp.items():
+    servers.setdefault(server.name, []).append(name)
+  return MCP_CATALOG.format(
+      catalog="\n".join(f"{s}: {', '.join(n)}" for s, n in servers.items())
+  )
+
+
+def find_mcp(session, query):
+  """Describes the task's own tools that best match `query`.
+
+  Args:
+    session: Active `taskbridge.Session` with `session.mcp` set.
+    query: A tool name or words for what is needed.
+
+  Returns:
+    The matching tools' descriptions and parameter schemas.
+  """
+  words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+  def score(item):
+    name, (_, t) = item
+    text = f"{name} {t.get('description') or ''}".lower()
+    return (
+        (query == name) * 100
+        + sum(w in name.lower() for w in words) * 3
+        + sum(w in text for w in words)
+    )
+
+  best = [
+      item
+      for item in sorted(session.mcp.items(), key=score, reverse=True)[:8]
+      if score(item) > 0
+  ]
+  if not best:
+    return f"no tool matches {query!r}; the names are in the system prompt"
+  found = [
+      f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+      f" {json.dumps(t.get('inputSchema') or {})}"
+      for name, (_, t) in best
+  ]
+  while len(found) > 1 and len("\n\n".join(found)) > RESULT_CHARS:
+    found.pop()
+  return "\n\n".join(found)
+
+
+async def run_mcp(session, name, args):
+  """Runs mcp_find, mcp_call or one of the task's tools offered directly.
+
+  Args:
+    session: Active `taskbridge.Session` with `session.mcp` set.
+    name: The function the model called.
+    args: Its arguments.
+
+  Returns:
+    The clipped result or error text.
+  """
+  if name == "mcp_find":
+    return find_mcp(session, str(args.get("query", "")))
+  if name == "mcp_call":
+    name = str(args.get("tool", ""))
+    if name not in session.mcp:
+      return f"error: there is no tool named {name!r}; use mcp_find"
+    args = args.get("arguments") or {}
+    if isinstance(args, str):
+      args = json.loads(args or "{}")
+  server, t = session.mcp[name]
+  try:
+    return clip(await server.call(t["name"], args))
+  except (taskbridge.MCPError, taskbridge.TaskError, RuntimeError) as exc:
+    return f"error: {type(exc).__name__}: {exc}"
 
 
 def clip(text):
@@ -655,6 +885,8 @@ async def run_tool(session, fn, scratch_only=False):
         raise
       except Exception as exc:  # an unreadable picture, from any library
         return f"error: {type(exc).__name__}: {exc}"
+    if name in ("mcp_find", "mcp_call") or name in getattr(session, "mcp", {}):
+      return await run_mcp(session, name, args)
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
@@ -766,19 +998,24 @@ async def compact(session, messages, brief, tokens):
   await log_long(session, "notes", text, prefix="compact")
 
 
-def conversation(system, session, prompt):
+def conversation(system, session, prompt, extra=""):
   """Creates the initial `[system, user]` message list for a role.
 
   Args:
     system: System prompt template containing `{workdir}`.
     session: Active `taskbridge.Session` providing `workdir`.
     prompt: Initial user message content.
+    extra: Text added to the system prompt as it is, such as the section on
+      the task's own tools.
 
   Returns:
     A two-element list of OpenAI chat message dictionaries.
   """
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir) + extra,
+      },
       {"role": "user", "content": prompt},
   ]
 
@@ -849,7 +1086,7 @@ async def agent(
           client.chat.completions.create(
               model=MODEL,
               messages=marked(messages),
-              tools=TOOLS,
+              tools=getattr(session, "tools", TOOLS),
               tool_choice="none" if wrap_up else "auto",
               reasoning_effort=EFFORT,
               max_completion_tokens=MAX_OUTPUT_TOKENS,
@@ -1108,7 +1345,7 @@ async def read_text(session, path):
     return ""
 
 
-async def extract(session, task):
+async def extract(session, task, mcp_note=""):
   """Has an extractor write the requirements checklist and returns it.
 
   The extractor writes one file per requirement source under `REQS`, so a
@@ -1118,6 +1355,7 @@ async def extract(session, task):
   Args:
     session: Active `taskbridge.Session` for the task.
     task: The task instruction.
+    mcp_note: The system-prompt section on the task's own tools, or `""`.
 
   Returns:
     The checklist text, or `""` if none was written.
@@ -1125,7 +1363,12 @@ async def extract(session, task):
   await session.log("gate: checklist starts")
   note = await agent(
       session,
-      conversation(EXTRACTOR, session, f"## Task\n{task}"),
+      conversation(
+          EXTRACTOR,
+          session,
+          f"## Task\n{task}",
+          mcp_note + (MCP_READ_ONLY if mcp_note else ""),
+      ),
       WRAP_UP_SEC,
       stop=EXTRACT_OVER,
       max_steps=EXTRACT_STEPS,
@@ -1235,9 +1478,10 @@ async def solve(session):
     await session.exec(f"mkdir -p {os.path.dirname(NOTES)} && touch {START_MARK}")
   except taskbridge.TaskError as exc:
     await session.log(f"compact: no start mark ({exc})")
+  mcp_note = await connect_mcp(session)
   left = session.time_left()
   roomy = left is None or left >= GATE_MIN_SEC  # a short task gets neither
-  checklist = await extract(session, task) if LEDGER and roomy else ""
+  checklist = await extract(session, task, mcp_note) if LEDGER and roomy else ""
   hard = hard_items(checklist)
   brief = task
   if checklist.strip():
@@ -1247,7 +1491,7 @@ async def solve(session):
           f" {CHECKLIST}]"
       )
     brief += LEDGER_NOTE.format(path=CHECKLIST, checklist=checklist)
-  work = conversation(SYSTEM, session, brief)
+  work = conversation(SYSTEM, session, brief, mcp_note)
   summary = await agent(
       session, work, WRAP_UP_SEC, final=True, compact_at=COMPACT_AT
   )

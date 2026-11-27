@@ -29,6 +29,15 @@ pypdfium2), and sends it to the model as an image, so it works whatever the
 task's container has installed. `read_file` answers a picture, a PDF or a ZIP
 file with a pointer to `view_image` or a command instead of its bytes.
 
+**The task's own tools.** Some tasks come with MCP servers for the project's
+applications, such as a work-package tracker, mail or a document editor.
+`connect_mcp()` lists their tools through the kit's `taskbridge.MCPClient`.
+Up to 40,000 characters of tool definitions go to the model as functions of
+their own. A larger set is listed in the system prompt by name only, and the
+model calls `mcp_find` to see a tool's parameters and `mcp_call` to run it.
+The extractor gets the same tools, with the instruction to read through them
+and not to create or change anything.
+
 **The audit (off by default).** With `GATE_ROUNDS` above 0 the worker's answer
 is not accepted as it stands. The worker is sent back to write an audit file
 with one line per `HARD` item: the value it reads out of the delivered file,
@@ -196,6 +205,28 @@ runs of this task; an earlier run with the same choice also scored 0.372. The
 second line did not stop every wide search: in this run the worker saw the
 checklist's working directory under `/tmp` and ran one `find /` over file
 names like it. It did not look for graders.
+
+**Tasks that ask for something in an application.** Until this change the
+harness ignored a task's MCP servers, and the kit's check warned about it.
+One public task asks for a work package in the project tracker, which no file
+in the container can stand in for. With the tools connected the kit's MCP
+check passes, and three rubric tasks ran for the first time, judged locally by
+Gemini 3.8 Flash, not by the official judge, so the scores are a reference
+only:
+
+| Task | Task tools | Score | Steps | Cost |
+|---|---|---|---|---|
+| `landscape-sheet-revision` | none | 0.714 | 110 | $1.83 |
+| `fire-solve-convergence` | 141, by name | 0.271 | 143 | $2.04 |
+| `backfeed-energization-reply` | 353, by name | 0.131 | 134 | $2.78 |
+
+On `backfeed-energization-reply` the extractor made 18 calls to the task's
+tools and changed nothing; the worker made 20, created the work package, read
+it back, and checked its reply with the document tool. The low score is the
+engineering, not the tools: the worker read the schedules that hold the
+faults and did not see them as faults. On `fire-solve-convergence` the
+worker called none of the 141 tools, because every input is also a file; the
+kit's `custom-openai` sample on the same model scored 0.240 there.
 
 ## Settings
 
