@@ -121,8 +121,10 @@ switch.
 **Dropping old thought signatures (off by default).** Gemini returns a thought
 signature with each turn, and every later call pays for it as input tokens, as
 many as the turn's reasoning took. With `DROP_SIGNATURES=1` only the newest
-turn keeps its signature. A replay of the eight runs put the saving at 11 to
-20 percent. But after five or six turns without signatures Gemini stopped
+turn keeps its signature. A replay of the eight runs put the saving at 12
+percent: a signature removed was only being read from cache at a tenth of the
+price, and the turns after it have to be cached again at full price. But
+after five or six turns without signatures Gemini stopped
 reasoning: 94 to 98 percent of its calls had no reasoning, where before every
 call had some.
 
@@ -136,7 +138,10 @@ Without reasoning, 24 of the 52 register rows on `wind-diaphragm-shear` cited
 clauses the grader cannot find in the document, too many for any scenario to
 score. `division-26-specifications` went on for 576 steps, to a prompt of
 591,000 tokens. The two runs that cost less did so because the model stopped
-reasoning, and both scored lower. So the switch is off.
+reasoning, and both scored lower. So the switch is off. In a 30-step test
+the model kept reasoning when the newest 10 turns kept their signatures, but
+by the same replay that saves 5 percent at most, less than one run varies
+from the next.
 
 ## Settings
 
