@@ -20,9 +20,14 @@ the worker as a list to find missed requirements with, not to copy into a
 deliverable.
 
 **The worker.** `agent()` sends a system prompt, the task instruction with the
-checklist, and three tools (`bash`, `read_file`, `write_file`). Each tool call
-runs in the task container and its result goes back to the model with the
-remaining task time, until the model answers without calling a tool.
+checklist, and four tools (`bash`, `read_file`, `write_file`, `view_image`).
+Each tool call runs in the task container and its result goes back to the
+model with the remaining task time, until the model answers without calling a
+tool. `view_image` reads an image file or a PDF from the container, renders the
+page, or a region of it to zoom in, in the harness itself (Pillow and
+pypdfium2), and sends it to the model as an image, so it works whatever the
+task's container has installed. `read_file` answers a picture, a PDF or a ZIP
+file with a pointer to `view_image` or a command instead of its bytes.
 
 **The audit (off by default).** With `GATE_ROUNDS` above 0 the worker's answer
 is not accepted as it stands. The worker is sent back to write an audit file
@@ -143,6 +148,27 @@ the model kept reasoning when the newest 10 turns kept their signatures, but
 by the same replay that saves 5 percent at most, less than one run varies
 from the next.
 
+**Looking at drawings.** Without a way to see a picture, the worker on
+`data-hall-mep-routing`, whose inputs are seven PNG drawings and whose
+container has no image library, wrote a PNG decoder and printed the drawings
+as ASCII art for 185 steps. It read 8 cooling units where there are 22 and
+put north at the bottom. With `view_image` it looked at each sheet whole and
+then zoomed into 3 to 5 regions of it, 73 views in all:
+
+| Task | Without | With `view_image` |
+|---|---|---|
+| `data-hall-mep-routing` | 0.000; 428 steps; $13.79; nothing connected, 43,475 clashes | 0.000; 254 steps; $3.84; every row and all 22 units connected, 33 clashes |
+| `division-26-specifications` | 0.186; 200 steps; $4.33 | 0.164; 192 steps; $4.32; no views |
+
+The drawings are now read right: the connectivity gate passed for the first
+time. The task still scores 0 because of 33 hard clashes: 31 where segments of
+one service run into each other at a junction, by up to 342 mm, and 2 where a
+sprinkler head sits in a column. The worker ran its own clash test on the final
+model and it reported none; why it missed them is not traced. On a task
+that needs no pictures the tool was not used and cost nothing; the lower
+score is within what that task varies from run to run (0.164 to 0.221 over
+five runs of near-identical harnesses).
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -166,7 +192,7 @@ Set these under `env:` in `submission.yaml`.
 |---|---|
 | `serve.py` | The checklist, the worker loop, the audit, and the tool definitions |
 | `taskbridge.py` | Serve protocol implementation, unchanged from the kit |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
+| `requirements.txt` | Pinned `openai`, `websockets`, `pillow` and `pypdfium2` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |
 
 ## License

@@ -14,7 +14,8 @@
 #
 # Modified by Xiaohui Lu, 2026: the loop of the `minimal` sample became
 # `agent()`; the requirements checklist, the audit against it, the
-# compaction into notes and the dropping of old thought signatures are new.
+# view_image tool, the compaction into notes and the dropping of old thought
+# signatures are new.
 
 """A tool-calling loop with a requirements checklist and an audit against it.
 
@@ -22,9 +23,12 @@
    own reads every requirement source of the task from start to end and writes
    a checklist, one line per requirement, marked HARD or SOFT. `LEDGER=0`
    leaves this out.
-2. The worker. It gets the task, the checklist, and three tools that act in the
+2. The worker. It gets the task, the checklist, and four tools that act in the
    task container. Each tool call runs there and its result goes back to the
-   model, until the model answers without calling a tool.
+   model, until the model answers without calling a tool. view_image renders
+   an image file or a PDF page here, whole or a zoomed region, and the picture
+   goes to the model as an image; read_file points picture and other binary
+   files to it or to a command instead of returning their bytes as text.
 3. The audit. That answer is not accepted as it stands. The worker is sent back
    to write an audit file with one line per HARD item: the value it reads out
    of the delivered file, and PASS, FAIL or NA. It fixes what fails. The
@@ -43,16 +47,21 @@
    `DROP_SIGNATURES=1` only the newest turn keeps its signature. Off by
    default: the model stopped reasoning.
 
-With the checklist, compaction and signature dropping left out this is the
-`minimal` sample's loop.
+With the checklist and view_image left out, and compaction and signature
+dropping off, this is the `minimal` sample's loop.
 """
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
+import shlex
 
 import openai
+from PIL import Image
+import pypdfium2
 import taskbridge
 
 MODEL = os.environ["MODEL_NAME"]
@@ -160,6 +169,27 @@ NOTES_STEPS = 3  # tool-calling turns the worker has to write its notes
 NOTES_CHARS = 40_000  # longer notes reach the new conversation cut short
 FILES_SHOWN = 200  # changed files listed after a compaction
 
+# view_image sends a picture to the model as an image at most this many pixels
+# on its longer side. A region is cut out before that, so zooming in on one
+# shows it in more detail. PDF pages render at up to VIEW_MAX_SCALE x 72 dpi.
+VIEW_SIDE = 2000
+VIEW_MIN_SIDE = 1000  # a smaller region of an image file is enlarged to this
+VIEW_MAX_SCALE = 8
+VIEW_PNG_BYTES = 4 << 20  # a larger PNG goes as a JPEG instead
+Image.MAX_IMAGE_PIXELS = 300_000_000  # large scanned sheets are fine
+READ_PART = 8 << 20  # a file over the 10 MB one read returns is read in parts
+# read_file answers these with a pointer instead of their bytes as text
+_LOOK = "look at it with view_image"
+BINARY = (
+    (b"\x89PNG", "a PNG image", _LOOK),
+    (b"\xff\xd8\xff", "a JPEG image", _LOOK),
+    (b"GIF8", "a GIF image", _LOOK),
+    (b"II*\x00", "a TIFF image", _LOOK),
+    (b"MM\x00*", "a TIFF image", _LOOK),
+    (b"%PDF-", "a PDF", "extract its text with a command, or " + _LOOK + " page by page"),
+    (b"PK\x03\x04", "a ZIP archive (as are .docx, .xlsx and .pptx files)", "read it with a command"),
+)
+
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
 # calls are non-streaming, a max-effort response can take over 15 minutes
@@ -169,9 +199,10 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
-code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
-it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
-results."""
+code, not by hand. Look at drawings, figures and scanned pages with view_image instead of decoding them in code, and \
+zoom into a region to read small text, dimensions and symbols. Write each deliverable exactly where and in the format \
+the task asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of \
+each deliverable, where it is, and the key results."""
 
 EXTRACTOR = """You prepare the acceptance checklist for an engineering task in a Linux container with no internet \
 access. Another engineer does the task from your checklist and is then audited against it line by line, so it has to \
@@ -337,6 +368,39 @@ TOOLS = [
         path="string",
         content="string",
     ),
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "Look at a picture: an image file (PNG, JPEG, TIFF, GIF, BMP,"
+                " WebP) or one page of a PDF, such as a drawing, a figure or a"
+                " scanned page. You see the picture itself. To read small"
+                " text, dimensions or symbols, ask for a region: the part"
+                " between two corners given as fractions of the picture's"
+                " width and height, measured from its top left corner."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "page": {
+                        "type": "integer",
+                        "description": "PDF page or image frame, from 1",
+                    },
+                    "region": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": (
+                            "[left, top, right, bottom], each from 0 to 1;"
+                            " leave it out for the whole picture"
+                        ),
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
 
@@ -423,6 +487,112 @@ def drop_signatures(messages):
       m["tool_call_id"] = renamed[m["tool_call_id"]]
 
 
+async def read_bytes(session, path):
+  """Reads a whole file from the task container, in parts if it is large.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    path: File path inside the task container.
+
+  Returns:
+    The file's bytes.
+  """
+  result = await session.read_result(path)
+  if not result.get("ok"):
+    raise taskbridge.TaskError(result.get("error"))
+  if not result.get("truncated"):
+    return base64.b64decode(result["content_b64"])
+  part, parts = "/tmp/.view_part", []
+  for start in range(0, int(result["size"]), READ_PART):
+    await session.exec(
+        f"dd if={shlex.quote(path)} of={part} bs=1M skip={start >> 20}"
+        f" count={READ_PART >> 20} status=none"
+    )
+    parts.append(await session.read_file(part))
+  await session.exec(f"rm -f {part}")
+  return b"".join(parts)
+
+
+def picture(data, page, box):
+  """Renders one page or frame of a picture file, cut to `box`.
+
+  Args:
+    data: The bytes of a PDF or an image file.
+    page: The PDF page or image frame, from 1.
+    box: (left, top, right, bottom) as fractions of the width and height.
+
+  Returns:
+    The rendered `PIL.Image` in RGB, and a description of the whole page.
+  """
+  x0, y0, x1, y1 = box
+  if data[:5] == b"%PDF-":
+    pdf = pypdfium2.PdfDocument(data)
+    if not 1 <= page <= len(pdf):
+      raise ValueError(f"the PDF has pages 1 to {len(pdf)}")
+    sheet = pdf[page - 1]
+    w, h = sheet.get_size()  # points
+    scale = min(VIEW_MAX_SCALE, VIEW_SIDE / max((x1 - x0) * w, (y1 - y0) * h))
+    img = sheet.render(
+        scale=scale,
+        crop=(x0 * w, (1 - y1) * h, (1 - x1) * w, y0 * h),
+        fill_color=(255, 255, 255, 255),
+    ).to_pil()
+    whole = f"page {page} of {len(pdf)}, {w:.0f} x {h:.0f} pt"
+  else:
+    img = Image.open(io.BytesIO(data))
+    frames = getattr(img, "n_frames", 1)
+    if not 1 <= page <= frames:
+      raise ValueError(f"the image has frames 1 to {frames}")
+    img.seek(page - 1)
+    w, h = img.size
+    img = img.crop((round(x0 * w), round(y0 * h), round(x1 * w), round(y1 * h)))
+    img.thumbnail((VIEW_SIDE, VIEW_SIDE))
+    grow = min(VIEW_MAX_SCALE / 2, VIEW_MIN_SIDE / max(img.size))
+    if grow > 1:  # a small region is enlarged, so its text is not tiny
+      img = img.resize(
+          (round(img.width * grow), round(img.height * grow)), Image.LANCZOS
+      )
+    whole = f"{w} x {h} px" + (f", frame {page} of {frames}" if frames > 1 else "")
+  if img.mode != "RGB":
+    rgba = img.convert("RGBA")
+    img = Image.new("RGB", rgba.size, "white")
+    img.paste(rgba, mask=rgba.getchannel("A"))
+  return img, whole
+
+
+async def view_image(session, args):
+  """Runs a `view_image` call.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    args: The call's arguments: `path`, and optionally `page` and `region`.
+
+  Returns:
+    The tool result text, and the image as a Chat Completions content part.
+  """
+  path = str(args["path"])
+  page = int(args.get("page") or 1)
+  box = tuple(min(1.0, max(0.0, float(v))) for v in args.get("region") or (0, 0, 1, 1))
+  if len(box) != 4 or box[2] - box[0] < 0.005 or box[3] - box[1] < 0.005:
+    raise ValueError("region takes [left, top, right, bottom], left < right and top < bottom")
+  data = await read_bytes(session, path)
+  img, whole = await asyncio.to_thread(picture, data, page, box)
+  out = io.BytesIO()
+  img.save(out, "PNG", optimize=True)
+  kind = "png"
+  if out.tell() > VIEW_PNG_BYTES:
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    kind = "jpeg"
+  url = f"data:image/{kind};base64,{base64.b64encode(out.getvalue()).decode()}"
+  region = "the whole picture" if box == (0, 0, 1, 1) else "region [{:g}, {:g}, {:g}, {:g}]".format(*box)
+  text = (
+      f"{path}: {whole}; {region}, shown at {img.width} x {img.height} px. The"
+      " picture is in the next message."
+  )
+  return text, {"type": "image_url", "image_url": {"url": url}}
+
+
 async def run_tool(session, fn, scratch_only=False):
   """Executes a single tool call in the task container and returns its output.
 
@@ -437,7 +607,8 @@ async def run_tool(session, fn, scratch_only=False):
       for the extractor.
 
   Returns:
-    The clipped tool output or error string to send back to the model.
+    The clipped tool output or error string to send back to the model; for
+    `view_image`, that text and the image's content part.
   """
   name = fn["name"]
   try:
@@ -456,9 +627,14 @@ async def run_tool(session, fn, scratch_only=False):
       result = await session.exec(args["command"])
       return clip(f"exit code {result['exit_code']}\n{result['output']}")
     if name == "read_file":
-      return clip(
-          (await session.read_file(args["path"])).decode("utf-8", "replace")
-      )
+      data = await session.read_file(args["path"])
+      for magic, kind, use in BINARY:
+        if data.startswith(magic):
+          return (
+              f"error: {args['path']} is {kind} ({len(data)} bytes), not text;"
+              f" {use}"
+          )
+      return clip(data.decode("utf-8", "replace"))
     if name == "write_file":
       path = os.path.normpath(str(args["path"]))
       if scratch_only and not path.startswith(SCRATCH):
@@ -470,6 +646,13 @@ async def run_tool(session, fn, scratch_only=False):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if name == "view_image":
+      try:
+        return await view_image(session, args)
+      except (taskbridge.TaskError, KeyError):
+        raise
+      except Exception as exc:  # an unreadable picture, from any library
+        return f"error: {type(exc).__name__}: {exc}"
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
@@ -733,11 +916,16 @@ async def agent(
       continue
     nudges, head, steps = 0, "", steps + 1
     messages.append(turn)
+    images = []  # view_image results; a tool message carries text only
     for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
       content = await run_tool(session, call["function"], scratch_only)
+      if isinstance(content, tuple):
+        content, image = content
+        images.append(image)
+        await session.log(f"view_image: {content[:200]}")
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -745,6 +933,19 @@ async def agent(
       messages[-1][
           "content"
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+    if images:
+      messages.append({
+          "role": "user",
+          "content": [
+              {
+                  "type": "text",
+                  "text": "The picture from view_image:"
+                  if len(images) == 1
+                  else "The pictures from view_image, in the order called:",
+              },
+              *images,
+          ],
+      })
     if asked is not None:
       now = await read_text(session, NOTES)
       if now.strip() and now != notes_before:
