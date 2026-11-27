@@ -118,6 +118,26 @@ item.
 That may not be the compaction's doing. Compaction stays in the code as a
 switch.
 
+**Dropping old thought signatures (off by default).** Gemini returns a thought
+signature with each turn, and every later call pays for it as input tokens, as
+many as the turn's reasoning took. With `DROP_SIGNATURES=1` only the newest
+turn keeps its signature. A replay of the eight runs put the saving at 11 to
+20 percent. But after five or six turns without signatures Gemini stopped
+reasoning: 94 to 98 percent of its calls had no reasoning, where before every
+call had some.
+
+| Task | Without | Old signatures dropped |
+|---|---|---|
+| `wind-diaphragm-shear` | 0.173; 186 steps; $4.58 | 0.000; 212 steps; $2.82 |
+| `division-26-specifications` | 0.186; 200 steps; $4.33 | 0.221; 576 steps; $15.10 |
+| `mv-conveyance-study` | 0.283; 270 steps; $6.10 | 0.227; 249 steps; $3.59 |
+
+Without reasoning, 24 of the 52 register rows on `wind-diaphragm-shear` cited
+clauses the grader cannot find in the document, too many for any scenario to
+score. `division-26-specifications` went on for 576 steps, to a prompt of
+591,000 tokens. The two runs that cost less did so because the model stopped
+reasoning, and both scored lower. So the switch is off.
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -131,6 +151,7 @@ Set these under `env:` in `submission.yaml`.
 | `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |
 | `COMPACT_AT` | `0` | Prompt tokens at which the worker writes notes and its conversation restarts from the task and the notes. `0` never compacts. |
 | `COMPACT_MIN_SEC` | `600` | No compaction with less task time left than this |
+| `DROP_SIGNATURES` | `0` | `1` sends a Gemini thought signature back with the newest model turn only. The model then stops reasoning. |
 | `MAX_OUTPUT_TOKENS` | `32000` | Lower it for a model with a small context window |
 | `REASONING_EFFORT` | the model's highest | Overrides the reasoning level |
 

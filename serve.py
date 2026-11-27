@@ -13,8 +13,8 @@
 # limitations under the License.
 #
 # Modified by Xiaohui Lu, 2026: the loop of the `minimal` sample became
-# `agent()`; the requirements checklist, the audit against it and the
-# compaction into notes are new.
+# `agent()`; the requirements checklist, the audit against it, the
+# compaction into notes and the dropping of old thought signatures are new.
 
 """A tool-calling loop with a requirements checklist and an audit against it.
 
@@ -38,9 +38,13 @@
    the conversation restarts from the task, the checklist and the notes.
    Off by default (`COMPACT_AT=0`): a step cost less, but the worker took more
    steps after each restart.
+5. Thought signatures. On Gemini each later call pays for every earlier turn's
+   reasoning, which comes back with the turn's thought signature. With
+   `DROP_SIGNATURES=1` only the newest turn keeps its signature. Off by
+   default: the model stopped reasoning.
 
-With the checklist and compaction left out this is the `minimal` sample's
-loop.
+With the checklist, compaction and signature dropping left out this is the
+`minimal` sample's loop.
 """
 
 import asyncio
@@ -101,6 +105,14 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # breakpoints) so each turn reads the prior conversation from cache. Other
 # providers cache automatically without markers.
 CACHE_MARK = "claude" in MODEL.lower()
+# Gemini returns a thought signature with each model turn and charges every
+# later call for it as input tokens, as many as the turn's reasoning took.
+# With DROP_SIGNATURES=1 only the newest model turn keeps its signature; the
+# older ones go back without. Off by default: Gemini 3.8 Flash then stopped
+# reasoning after five or six such turns (see the README).
+DROP_SIGNATURES = "gemini" in MODEL.lower() and (
+    os.environ.get("DROP_SIGNATURES", "0") != "0"
+)
 
 # Whether an extractor writes the requirements checklist before the work.
 LEDGER = os.environ.get("LEDGER", "1") != "0"
@@ -378,6 +390,39 @@ def marked(messages):
   return out
 
 
+def drop_signatures(messages):
+  """Takes the thought signature off every model turn but the newest.
+
+  The endpoint puts a Gemini signature in the turn's and each tool call's
+  `provider_specific_fields`, and into the tool call's ID as well, so an older
+  call gets a new ID and its tool result follows it. Each call changes only the
+  turn that was newest on the call before, so the prompt up to that turn stays
+  the same and the endpoint's cache still covers it.
+
+  Args:
+    messages: The conversation, changed in place.
+  """
+  newest = max(
+      (n for n, m in enumerate(messages) if m["role"] == "assistant"),
+      default=0,
+  )
+  renamed = {}
+  for n, m in enumerate(messages):
+    if m["role"] == "assistant" and n < newest:
+      for key in (
+          "provider_specific_fields", "reasoning_content", "thinking_blocks"
+      ):
+        m.pop(key, None)
+      for i, call in enumerate(m.get("tool_calls") or ()):
+        call.pop("provider_specific_fields", None)
+        if not call["id"].startswith("old_"):
+          new = f"old_{n}_{i}"
+          renamed[call["id"]] = new
+          call["id"] = new
+    elif m["role"] == "tool" and m.get("tool_call_id") in renamed:
+      m["tool_call_id"] = renamed[m["tool_call_id"]]
+
+
 async def run_tool(session, fn, scratch_only=False):
   """Executes a single tool call in the task container and returns its output.
 
@@ -612,6 +657,8 @@ async def agent(
       timeout = max(min(left, WRAP_UP_SEC), left - until)
     else:
       timeout = left - until
+    if DROP_SIGNATURES:
+      drop_signatures(messages)
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
