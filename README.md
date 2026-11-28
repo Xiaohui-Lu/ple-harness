@@ -282,9 +282,23 @@ records under review in a conversation of its own might; that is not built.
 `frame-extension-method` has the design of its best run and the score of its
 baseline: the register leaves out one hard rule that carries no number, which
 caps four items at 0.25 that scored 0.84 to 0.91 when the row was there. The
-checklist had the rule. In the four earlier runs with a checklist the worker
-opened the checklist file 6 to 37 times; in this run it did not open it. One
-run cannot tell a change in behaviour from the variation between runs.
+checklist had the rule. One run cannot tell a change in behaviour from the
+variation between runs, so the task was run once more on the same code:
+
+| Run of `frame-extension-method` | Score | Expected rows in the register | Hard rules left out | Tool calls that open the checklist file |
+|---|---|---|---|---|
+| Four earlier runs with a checklist | 0.372 to 0.439 | 55 to 58 of 60 | none | 5 to 21 |
+| With the six changes, first run | 0.360 | 53 of 60 | 1 | 0 |
+| With the six changes, second run; 143 steps; $2.47 | 0.432 | 58 of 60 | none | 6 |
+
+The second run registers the rule, and its four compliant items score 0.74 to
+0.88. The miss is variation between runs: once in six runs of this task with a
+checklist. It was the one run in which the worker did not open the checklist
+file. The whole list is in the worker's instructions as well, so this is a
+coincidence noted, not a cause shown. The two scores from the same code are
+0.072 apart, about what the checklist itself gained on this task (0.360 to
+0.439). That is why the tables here count what a change was for and do not
+lean on the score of one run.
 
 ## Settings
 
