@@ -12,10 +12,14 @@ being extended one measured change at a time. It runs on the Google-sponsored
 
 **The checklist.** Before the work starts, an extractor in a conversation of
 its own reads every requirement source of the task from start to end and
-writes a checklist under `/tmp/gate/reqs/`, one file per source and one line
-per requirement: an ID, where it is stated, the requirement with its value,
-`HARD` or `SOFT`, and what in the deliverables shows it. It can write only
-under `/tmp`. The harness joins the files, logs the checklist, and gives it to
+writes a checklist under `/tmp/checklist/reqs/`, one file per source and one
+line per requirement: an ID, where it is stated, the requirement with its
+value, `HARD` or `SOFT`, and what in the deliverables shows it. It can write
+only under `/tmp`, and it is told to work from the task's files only. It has
+`EXTRACT_STEPS` tool-calling turns (60): its prompt says so, and 15 turns
+before the cap the harness adds a reminder to its tool result to write down
+every source it has read. The harness joins the files, counts them itself
+instead of taking the extractor's count, logs the checklist, and gives it to
 the worker as a list to find missed requirements with, not to copy into a
 deliverable.
 

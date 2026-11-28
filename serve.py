@@ -134,10 +134,19 @@ GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "0"))
 # all of it: the cap bounds the cost.
 EXTRACT_STEPS = int(os.environ.get("EXTRACT_STEPS", "60"))
 AUDIT_STEPS = int(os.environ.get("AUDIT_STEPS", "60"))
+# Turns before its cap at which the extractor is told to write down what it
+# has read. On tasks with dozens of small files it read all of them first and
+# reached the cap with one to nine sources written.
+EXTRACT_WARN = int(os.environ.get("EXTRACT_WARN", "15"))
 LIST_DIR = "/tmp/checklist"  # the checklist's files; plain names on purpose
 REQS = f"{LIST_DIR}/reqs"  # the extractor's files, one per requirement source
 CHECKLIST = f"{LIST_DIR}/checklist.md"  # those files joined
 AUDIT_FILE = f"{LIST_DIR}/audit.md"  # the worker's audit, one line per HARD item
+EXTRACT_REMIND = (
+    f"[{EXTRACT_WARN} tool-calling turns left. Write the requirements of every"
+    f" source you have read and not yet written to {REQS} now, one file per"
+    " source, before you read anything more.]"
+)
 CHECKLIST_CHARS = 150_000  # a longer checklist reaches the worker cut short
 LOG_CHARS = 18_000  # one log message holds this much of a checklist or audit
 IDS_SHOWN = 150  # IDs named when the audit is sent back; the rest are counted
@@ -210,16 +219,18 @@ calling a tool: a short summary of each deliverable, where it is, and the key re
 EXTRACTOR = """You prepare the requirements checklist for an engineering task in a Linux container with no internet \
 access. Another engineer does the task from your checklist and is held to it line by line, so it has to be complete \
 and exact. Your tools act in the container, and bash starts in {workdir}. Work only from the task's own files; do not \
-search the machine for graders, tests or reference answers. Do not create or change any file outside /tmp.
+search the machine for graders, tests or reference answers. Do not create or change any file outside /tmp. You have \
+{steps} tool-calling turns in all, and only what is in a file under {reqs} when they run out is kept: write each \
+source's file as soon as you have read that source, not at the end.
 
 1. The task text below is the first requirement source: write its requirements to {reqs}/00_task.md before \
 anything else, in the line format of step 3. Then list every file under the task's folders with its size. Sort the \
 files into requirement sources (the task text, instructions, criteria, specifications, codes, standards, procedures, \
 letters, review comments, templates and their notes) and data. Files made during this session, such as scripts, notes \
 and an output folder, are neither: leave them alone.
-2. Read every requirement source from start to end. Convert PDF, Word and spreadsheet files to text first and page \
-through the whole text. Do not rely on head, tail or a keyword search for a rule document. Note which documents are \
-superseded or void, and which one governs where two disagree.
+2. Read every requirement source from start to end, the ones the task text names first. Convert PDF, Word and \
+spreadsheet files to text first and page through the whole text. Do not rely on head, tail or a keyword search for a \
+rule document. Note which documents are superseded or void, and which one governs where two disagree.
 3. As soon as you finish a source, write its requirements with write_file to {reqs}/NN_name.md, one file per \
 source and one line per requirement:
    ID | where it is stated (clause, section, page or line) | the requirement in one sentence, with its value, limit \
@@ -1031,12 +1042,15 @@ async def agent(
     max_steps=None,
     scratch_only=False,
     compact_at=0,
+    remind=None,
 ):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   The model is told to stop and answer once fewer than `until` seconds remain
   on the task clock, or once it has taken `max_steps` tool-calling turns. Its
   answer is appended to `messages`, so a later request continues from it.
+  With `remind`, a pair of a turn count and a text, the text is added to the
+  tool result of the turn that leaves that many turns before `max_steps`.
 
   Once a call's prompt passes `compact_at` tokens, the model is asked to write
   its notes to `NOTES`; when the file has changed, `compact()` restarts the
@@ -1055,6 +1069,7 @@ async def agent(
     max_steps: Tool-calling turns this step may take, or `None` for no cap.
     scratch_only: Whether `write_file` is limited to `SCRATCH`.
     compact_at: Prompt tokens that set off a compaction; 0 never compacts.
+    remind: `(turns_left, text)` for a reminder before the step cap, or `None`.
 
   Returns:
     The answer this step ended with, or `""` if it gave none.
@@ -1174,6 +1189,9 @@ async def agent(
       messages[-1][
           "content"
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+    if remind and max_steps is not None and max_steps - steps == remind[0]:
+      messages[-1]["content"] += f"\n{remind[1]}"
+      await session.log(f"reminder: {remind[1]}")
     if images:
       messages.append({
           "role": "user",
@@ -1370,24 +1388,29 @@ async def extract(session, task, mcp_note=""):
           session,
           f"## Task\n{task}",
           mcp_note + (MCP_READ_ONLY if mcp_note else ""),
+          steps=EXTRACT_STEPS,
           reqs=REQS,
       ),
       WRAP_UP_SEC,
       stop=EXTRACT_OVER,
       max_steps=EXTRACT_STEPS,
       scratch_only=True,
+      remind=(EXTRACT_WARN, EXTRACT_REMIND),
   )
+  written = "an unknown number of"  # counted here: the note's count is a claim
   try:
-    await session.exec(
-        f"mkdir -p {REQS} && cat {REQS}/*.md > {CHECKLIST} 2>/dev/null; true"
+    done = await session.exec(
+        f"mkdir -p {REQS} && cat {REQS}/*.md > {CHECKLIST} 2>/dev/null;"
+        f" ls {REQS} | grep -c '\\.md$'; true"
     )
+    written = done["output"].strip() or written
   except taskbridge.TaskError as exc:
     await session.log(f"gate: the checklist files could not be joined ({exc})")
   text = await read_text(session, CHECKLIST)
   await session.log(
       f"gate: checklist has {len(text.splitlines())} lines,"
-      f" {len(hard_items(text))} HARD items, {len(text)} characters; the"
-      f" extractor's note: {note[:2000]}"
+      f" {len(hard_items(text))} HARD items, {len(text)} characters, from"
+      f" {written} source files; the extractor's note: {note[:2000]}"
   )
   await log_long(session, "checklist", text)
   return text
