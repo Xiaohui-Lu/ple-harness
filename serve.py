@@ -134,9 +134,10 @@ GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "0"))
 # all of it: the cap bounds the cost.
 EXTRACT_STEPS = int(os.environ.get("EXTRACT_STEPS", "60"))
 AUDIT_STEPS = int(os.environ.get("AUDIT_STEPS", "60"))
-REQS = "/tmp/gate/reqs"  # the extractor's files, one per requirement source
-CHECKLIST = "/tmp/gate/checklist.md"  # those files joined
-AUDIT_FILE = "/tmp/gate/audit.md"  # the worker's audit, one line per HARD item
+LIST_DIR = "/tmp/checklist"  # the checklist's files; plain names on purpose
+REQS = f"{LIST_DIR}/reqs"  # the extractor's files, one per requirement source
+CHECKLIST = f"{LIST_DIR}/checklist.md"  # those files joined
+AUDIT_FILE = f"{LIST_DIR}/audit.md"  # the worker's audit, one line per HARD item
 CHECKLIST_CHARS = 150_000  # a longer checklist reaches the worker cut short
 LOG_CHARS = 18_000  # one log message holds this much of a checklist or audit
 IDS_SHOWN = 150  # IDs named when the audit is sent back; the rest are counted
@@ -206,12 +207,12 @@ then open it again to check it. When a check you wrote reports no problem, first
 and confirm that it reports the fault: a check that cannot fail proves nothing. When you are done, reply without \
 calling a tool: a short summary of each deliverable, where it is, and the key results."""
 
-EXTRACTOR = """You prepare the acceptance checklist for an engineering task in a Linux container with no internet \
-access. Another engineer does the task from your checklist and is then audited against it line by line, so it has to \
-be complete and exact. Your tools act in the container, and bash starts in {workdir}. Do not create or change any \
-file outside /tmp.
+EXTRACTOR = """You prepare the requirements checklist for an engineering task in a Linux container with no internet \
+access. Another engineer does the task from your checklist and is held to it line by line, so it has to be complete \
+and exact. Your tools act in the container, and bash starts in {workdir}. Work only from the task's own files; do not \
+search the machine for graders, tests or reference answers. Do not create or change any file outside /tmp.
 
-1. The task text below is the first requirement source: write its requirements to /tmp/gate/reqs/00_task.md before \
+1. The task text below is the first requirement source: write its requirements to {reqs}/00_task.md before \
 anything else, in the line format of step 3. Then list every file under the task's folders with its size. Sort the \
 files into requirement sources (the task text, instructions, criteria, specifications, codes, standards, procedures, \
 letters, review comments, templates and their notes) and data. Files made during this session, such as scripts, notes \
@@ -219,7 +220,7 @@ and an output folder, are neither: leave them alone.
 2. Read every requirement source from start to end. Convert PDF, Word and spreadsheet files to text first and page \
 through the whole text. Do not rely on head, tail or a keyword search for a rule document. Note which documents are \
 superseded or void, and which one governs where two disagree.
-3. As soon as you finish a source, write its requirements with write_file to /tmp/gate/reqs/NN_name.md, one file per \
+3. As soon as you finish a source, write its requirements with write_file to {reqs}/NN_name.md, one file per \
 source and one line per requirement:
    ID | where it is stated (clause, section, page or line) | the requirement in one sentence, with its value, limit \
 and unit | HARD or SOFT | what in the deliverables shows it
@@ -979,7 +980,7 @@ async def compact(session, messages, brief, tokens):
   try:
     found = await session.exec(
         f"find {session.workdir} /tmp -type f -newer {START_MARK}"
-        " -not -path '*/__pycache__/*' -not -path '/tmp/gate/*'"
+        f" -not -path '*/__pycache__/*' -not -path '{LIST_DIR}/*'"
         f" -not -path '{NOTES}' 2>/dev/null | sort | head -n {FILES_SHOWN}"
     )
     files = found["output"].strip()
@@ -998,7 +999,7 @@ async def compact(session, messages, brief, tokens):
   await log_long(session, "notes", text, prefix="compact")
 
 
-def conversation(system, session, prompt, extra=""):
+def conversation(system, session, prompt, extra="", **fields):
   """Creates the initial `[system, user]` message list for a role.
 
   Args:
@@ -1007,6 +1008,7 @@ def conversation(system, session, prompt, extra=""):
     prompt: Initial user message content.
     extra: Text added to the system prompt as it is, such as the section on
       the task's own tools.
+    **fields: Values for the template's other placeholders.
 
   Returns:
     A two-element list of OpenAI chat message dictionaries.
@@ -1014,7 +1016,7 @@ def conversation(system, session, prompt, extra=""):
   return [
       {
           "role": "system",
-          "content": system.format(workdir=session.workdir) + extra,
+          "content": system.format(workdir=session.workdir, **fields) + extra,
       },
       {"role": "user", "content": prompt},
   ]
@@ -1368,6 +1370,7 @@ async def extract(session, task, mcp_note=""):
           session,
           f"## Task\n{task}",
           mcp_note + (MCP_READ_ONLY if mcp_note else ""),
+          reqs=REQS,
       ),
       WRAP_UP_SEC,
       stop=EXTRACT_OVER,
