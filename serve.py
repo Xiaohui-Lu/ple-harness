@@ -252,12 +252,14 @@ MAX_TOOLS = 128  # functions one request may offer
 MCP_DIRECT = """
 
 The task also offers its own tools for its project applications (the functions named <server>__<tool>). Some inputs \
-may be only there, and the task may ask for something to be done in an application."""
+may be only there, and the task may ask for something to be done in an application. Reach an application only \
+through these tools; do not connect to its database or its service yourself."""
 MCP_CATALOG = """
 
 The task also offers its own tools for its project applications, listed below by server. Some inputs may be only \
 there, and the task may ask for something to be done in an application. Call mcp_find to see a tool's parameters, \
-then mcp_call to run it.
+then mcp_call to run it. Reach an application only through these tools; do not connect to its database or its \
+service yourself.
 {catalog}"""
 MCP_READ_ONLY = """ Read requirement sources in the task's applications too, through these tools, but do not create \
 or change anything there."""
