@@ -206,9 +206,9 @@ copy, so not all of the gain is the prompt's. `frame-extension-method` did not
 get worse: its pass rates differ from the earlier run in one family, the width
 of the scaffold platform, a design choice that went each way in three of six
 runs of this task; an earlier run with the same choice also scored 0.372. The
-second line did not stop every wide search: in this run the worker saw the
-checklist's working directory under `/tmp` and ran one `find /` over file
-names like it. It did not look for graders.
+second line was in the worker's prompt only, and in this run it was the
+extractor that ran one `find /` for file names like `*audit*` and `*gate*`.
+That is taken up below.
 
 **Tasks that ask for something in an application.** Until this change the
 harness ignored a task's MCP servers, and the kit's check warned about it.
@@ -232,6 +232,60 @@ faults and did not see them as faults. On `fire-solve-convergence` the
 worker called none of the 141 tools, because every input is also a file; the
 kit's `custom-openai` sample on the same model scored 0.240 there.
 
+**What those runs showed.** Reading the last four runs above turned up six
+things to change. All are in the prompts or in the extractor's loop, and none
+names a task.
+
+| Seen in the runs | Change |
+|---|---|
+| The extractor looked around the machine: a `find /` for names like `*grade*` and `*audit*` in three of the four runs, the shell history in one, `ls /tests` in one. The line against it was in the worker's prompt only. It found nothing | The extractor's prompt carries the same line. Its folder is `/tmp/checklist`, and its prompt no longer speaks of an audit |
+| On tasks with dozens of small files the extractor read for almost all of its 60 turns and had 3, 1 and 6 sources written when the cap came | Its prompt states the budget, the harness adds a reminder to the tool result 15 turns before the cap, and it counts the files itself |
+| The worker left its scripts next to the deliverable, and the judge received them with it | Scripts, drafts and test copies go under `/tmp/work` |
+| The worker tried to open an application's database directly when a tool did not show a field it wanted | The note on the task's tools says to reach an application only through them |
+| A value rounded for the report was fed into the next step, and five rubric lines that follow from it failed. The kit's sample had made the same mistake in the same place | The worker is told to carry full precision through a chain of calculations and to round a limit to its safe side |
+| Asked to answer for work done by others, the worker read the records and repeated them | The worker is told to check work under review against the governing code, row by row |
+
+One run of each task with all six changes (rubric tasks judged locally by
+Gemini 3.8 Flash, a reference only):
+
+| Task | Before | After |
+|---|---|---|
+| `frame-extension-method` | 0.372; 143 steps; $2.25 | 0.360; 135 steps; $1.84 |
+| `landscape-sheet-revision` | 0.714; 110 steps; $1.83 | 0.753; 140 steps; $2.40 |
+| `fire-solve-convergence` | 0.271; 143 steps; $2.04 | 0.326; 152 steps; $2.47 |
+| `backfeed-energization-reply` | 0.131; 134 steps; $2.78 | 0.164; 118 steps; $1.72 |
+
+| What the change was for | Before | After |
+|---|---|---|
+| Runs with a command outside the task's folders and `/tmp` | 4 of 4 | 0 of 4 |
+| Source files the extractor wrote, in the order of the table above | 14, 3, 1, 6 | 16, 24, 20, 18 |
+| Lines in the checklist | 226, 45, 17, 47 | 192, 212, 116, 103 |
+| Files handed to the judge that the task did not ask for (`landscape-sheet-revision`) | 2 | 0 |
+| Attempts to reach an application's database (`backfeed-energization-reply`) | 5 | 0 |
+| Rubric lines that follow from the unrounded value (`fire-solve-convergence`) | 0 of 5 pass | 0 of 5 pass |
+| Faults in the reviewed records that the reply names (`backfeed-energization-reply`) | 0 of 3 | 0 of 3 |
+
+The four changes to how the harness behaves did what they were for. The two
+sentences about the engineering did not. On `fire-solve-convergence` the
+worker now writes the exact values next to the rounded ones and rounds the
+limits to the safe side, but it still takes the two-decimal figure as the
+input to the next step. On `backfeed-energization-reply` the reply checks
+ratings and sizes by calculation and still passes the three items. A probe
+outside the harness sent the same model only the four schedules the worker
+had read: asked about the three rows, it named every fault with its article
+in both tries, and asked openly what stands in the way, it named two of the
+three. In the task, with the rest of the project's records in the
+conversation, it named none in two runs. The knowledge is there, and a
+sentence in the system prompt does not bring it to bear. A pass over the
+records under review in a conversation of its own might; that is not built.
+
+`frame-extension-method` has the design of its best run and the score of its
+baseline: the register leaves out one hard rule that carries no number, which
+caps four items at 0.25 that scored 0.84 to 0.91 when the row was there. The
+checklist had the rule. In the four earlier runs with a checklist the worker
+opened the checklist file 6 to 37 times; in this run it did not open it. One
+run cannot tell a change in behaviour from the variation between runs.
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -241,6 +295,7 @@ Set these under `env:` in `submission.yaml`.
 | `LEDGER` | `1` | `0` leaves out the checklist |
 | `GATE_ROUNDS` | `0` | Audit rounds after the worker answers. With this at `0` and `LEDGER=0` it is the plain loop, for comparison runs. |
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
+| `EXTRACT_WARN` | `15` | Turns before that cap at which the extractor is reminded to write down what it has read |
 | `AUDIT_STEPS` | `60` | Tool-calling turns one audit round may take |
 | `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |
 | `COMPACT_AT` | `0` | Prompt tokens at which the worker writes notes and its conversation restarts from the task and the notes. `0` never compacts. |
