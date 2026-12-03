@@ -28,7 +28,10 @@
    model, until the model answers without calling a tool. view_image renders
    an image file or a PDF page here, whole or a zoomed region, and the picture
    goes to the model as an image; read_file points picture and other binary
-   files to it or to a command instead of returning their bytes as text.
+   files to it or to a command instead of returning their bytes as text. If
+   the endpoint refuses a request that carries pictures, they are taken out
+   and the call is made again; after two such refusals view_image tells the
+   worker to read the file with code instead.
 3. The audit. That answer is not accepted as it stands. The worker is sent back
    to write an audit file with one line per HARD item: the value it reads out
    of the delivered file, and PASS, FAIL or NA. It fixes what fails. The
@@ -104,6 +107,19 @@ CONTEXT_FULL = re.compile(
     re.I,
 )
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
+# Statuses that say the endpoint refused the request as it was sent. When the
+# conversation carries pictures and the refusal is not about the context
+# window, the pictures are the one part of the request the harness can take
+# out; whether an endpoint takes pictures over Chat Completions cannot be told
+# ahead of the call.
+REFUSED = (400, 413, 415, 422)
+# refusals of a request with pictures after which view_image sends no more
+IMAGE_REFUSALS = 2
+NO_IMAGE = (
+    "[The picture could not be sent to the model: the endpoint refused the"
+    " request that carried it. Read the file another way: extract its text,"
+    " its tables or its geometry with code.]"
+)
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
@@ -900,6 +916,13 @@ async def run_tool(session, fn, scratch_only=False):
           f" bytes to {args['path']}"
       )
     if name == "view_image":
+      if getattr(session, "image_refusals", 0) >= IMAGE_REFUSALS:
+        return (
+            "error: the model endpoint refuses requests that carry a picture,"
+            " so view_image is off for the rest of this run; read"
+            f" {args.get('path')} another way: extract its text, its tables or"
+            " its geometry with code"
+        )
       try:
         return await view_image(session, args)
       except (taskbridge.TaskError, KeyError):
@@ -917,10 +940,11 @@ async def run_tool(session, fn, scratch_only=False):
 async def recover(session, messages, exc, waits, until):
   """Handles a failed model call and returns whether to retry.
 
-  On a 400 context-overflow error, shortens the oldest tool results. On a rate
-  limit, server error, or connection drop, sleeps for the next interval in
-  `RETRY_WAITS` (capped at the wrap-up deadline). Errors are logged rather than
-  added to the conversation.
+  On a 400 context-overflow error, shortens the oldest tool results. On another
+  refusal of the request while the conversation carries pictures, takes the
+  pictures out. On a rate limit, server error, or connection drop, sleeps for
+  the next interval in `RETRY_WAITS` (capped at the wrap-up deadline). Errors
+  are logged rather than added to the conversation.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -935,6 +959,8 @@ async def recover(session, messages, exc, waits, until):
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
   if status == 400 and CONTEXT_FULL.search(str(exc)):
     return await shorten(session, messages)
+  if status in REFUSED and await drop_images(session, messages, exc):
+    return True
   wait = next(waits, None)
   if wait is None or not (
       status is None or status in (408, 409, 429) or status >= 500
@@ -947,6 +973,42 @@ async def recover(session, messages, exc, waits, until):
       f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
   )
   await asyncio.sleep(wait)
+  return True
+
+
+async def drop_images(session, messages, exc):
+  """Takes every picture out of the conversation after a refused request.
+
+  A refused request is not sent again as it was. The pictures from view_image
+  are replaced by a line that says so and points to reading the file with
+  code, and the count of such refusals on `session` goes up; at
+  `IMAGE_REFUSALS` view_image stops sending pictures. A second refusal in a
+  row finds no picture left, so the error is raised as before.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    messages: The conversation, modified in place.
+    exc: The `openai.APIError` the call raised, for the log.
+
+  Returns:
+    Whether any picture was taken out.
+  """
+  found = 0
+  for m in messages:
+    if m["role"] != "user" or not isinstance(m["content"], list):
+      continue
+    here = sum(1 for part in m["content"] if part.get("type") == "image_url")
+    if here:
+      found += here
+      m["content"] = NO_IMAGE
+  if not found:
+    return False
+  session.image_refusals = getattr(session, "image_refusals", 0) + 1
+  await session.log(
+      f"request refused ({str(exc)[:200]}); took {found} picture(s) out of the"
+      f" conversation, refusal {session.image_refusals} of {IMAGE_REFUSALS}"
+      " before view_image stops sending them"
+  )
   return True
 
 

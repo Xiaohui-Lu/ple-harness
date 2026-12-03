@@ -8,7 +8,7 @@ being extended one measured change at a time. It runs on the Google-sponsored
 
 ## How it works
 
-`solve(session)` in `serve.py` runs three stages.
+`solve(session)` in `serve.py` has four parts; the last one is off by default.
 
 **The checklist.** Before the work starts, an extractor in a conversation of
 its own reads every requirement source of the task from start to end and
@@ -32,6 +32,16 @@ page, or a region of it to zoom in, in the harness itself (Pillow and
 pypdfium2), and sends it to the model as an image, so it works whatever the
 task's container has installed. `read_file` answers a picture, a PDF or a ZIP
 file with a pointer to `view_image` or a command instead of its bytes.
+
+Whether an endpoint takes pictures over Chat Completions cannot be told before
+the call, and a 400 used to end the task. Now, when a request that carries
+pictures is refused (400, 413, 415 or 422, and not for a full context), the
+harness replaces the pictures with a line telling the model to read the file
+with code, and makes the call again. After two such refusals `view_image`
+answers with that line and sends no more pictures. Tried through the local
+proxy with a picture whose bytes are not an image: Vertex AI answered 400, and
+the second call went through. Whether the competition's gateway takes pictures
+is still not known; this only keeps a task alive if it does not.
 
 **The task's own tools.** Some tasks come with MCP servers for the project's
 applications, such as a work-package tracker, mail or a document editor.
