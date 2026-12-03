@@ -17,22 +17,29 @@
 # view_image tool, the compaction into notes and the dropping of old thought
 # signatures are new.
 
-"""A tool-calling loop with a requirements checklist and an audit against it.
+"""A tool-calling loop with a requirements checklist and a review of records.
 
 1. The checklist. Before the work starts, an extractor in a conversation of its
    own reads every requirement source of the task from start to end and writes
    a checklist, one line per requirement, marked HARD or SOFT. `LEDGER=0`
    leaves this out.
-2. The worker. It gets the task, the checklist, and four tools that act in the
-   task container. Each tool call runs there and its result goes back to the
-   model, until the model answers without calling a tool. view_image renders
+2. The review of records. Where the task has the worker review or answer for
+   work done by others, a scout lists the records of that work, and each record
+   is checked item by item in a conversation that holds the task and that
+   record alone. The findings go to the worker as leads to confirm. A task
+   that asks for new work only has no such records and skips this. `REVIEW=0`
+   leaves it out.
+3. The worker. It gets the task, the checklist, the findings, and four tools
+   that act in the task container. Each tool call runs there and its result
+   goes back to the model, until the model answers without calling a tool.
+   view_image renders
    an image file or a PDF page here, whole or a zoomed region, and the picture
    goes to the model as an image; read_file points picture and other binary
    files to it or to a command instead of returning their bytes as text. If
    the endpoint refuses a request that carries pictures, they are taken out
    and the call is made again; after two such refusals view_image tells the
    worker to read the file with code instead.
-3. The audit. That answer is not accepted as it stands. The worker is sent back
+4. The audit. That answer is not accepted as it stands. The worker is sent back
    to write an audit file with one line per HARD item: the value it reads out
    of the delivered file, and PASS, FAIL or NA. It fixes what fails. The
    harness then reads the audit file itself and counts the HARD items that have
@@ -40,18 +47,18 @@
    them back by ID, with the PASS lines whose evidence names another file than
    the checklist does. Up to `GATE_ROUNDS` rounds. The audit is off by default
    (`GATE_ROUNDS=0`).
-4. Compaction. Each step sends the whole conversation again. Once the worker's
+5. Compaction. Each step sends the whole conversation again. Once the worker's
    prompt passes `COMPACT_AT` tokens, the worker writes its notes to a file and
    the conversation restarts from the task, the checklist and the notes.
    Off by default (`COMPACT_AT=0`): a step cost less, but the worker took more
    steps after each restart.
-5. Thought signatures. On Gemini each later call pays for every earlier turn's
+6. Thought signatures. On Gemini each later call pays for every earlier turn's
    reasoning, which comes back with the turn's thought signature. With
    `DROP_SIGNATURES=1` only the newest turn keeps its signature. Off by
    default: the model stopped reasoning.
 
-With the checklist and view_image left out, and compaction and signature
-dropping off, this is the `minimal` sample's loop.
+With the checklist, the review and view_image left out, and compaction and
+signature dropping off, this is the `minimal` sample's loop.
 """
 
 import asyncio
@@ -180,6 +187,40 @@ FILE_NAME = re.compile(
 # the task's time left.
 GATE_MIN_SEC = int(os.environ.get("GATE_MIN_SEC", "1200"))
 SCRATCH = "/tmp/"  # the only place the extractor's write_file may write
+
+# Whether records of work done by others, which the task has the worker review
+# or answer for, are checked one at a time in conversations of their own before
+# the work starts: a scout lists the records, a reviewer per record checks it
+# item by item, and the findings go to the worker as leads. In the worker's own
+# long conversation the model read such records and repeated them; asked about
+# the same records alone, it named their faults (see the README).
+REVIEW = os.environ.get("REVIEW", "1") != "0"
+REVIEW_FILES = int(os.environ.get("REVIEW_FILES", "8"))  # records checked at most
+SCOUT_STEPS = int(os.environ.get("SCOUT_STEPS", "12"))  # turns to list them
+SCOUT_WARN = 4  # turns before that cap at which the scout is reminded to answer
+REVIEW_STEPS = int(os.environ.get("REVIEW_STEPS", "20"))  # turns per record
+REVIEW_DIR = "/tmp/review"
+FINDINGS = f"{REVIEW_DIR}/findings.md"  # the reviewers' answers, joined
+FINDINGS_CHARS = 60_000  # longer findings reach the worker cut short
+VERDICTS = ("DOES NOT COMPLY", "CANNOT TELL", "COMPLIES")  # checked in order
+SCOUT_OVER = {
+    "role": "user",
+    "content": (
+        "Your turns are used up. Stop and reply now with the list itself: one"
+        " line per record in the format asked, or the single word NONE."
+    ),
+}
+SCOUT_REMIND = (
+    f"[{SCOUT_WARN} tool-calling turns left. Reply with the list as soon as"
+    " you can tell which files are records.]"
+)
+REVIEW_OVER = {
+    "role": "user",
+    "content": (
+        "Your turns are used up. Stop and reply now: the line for every item"
+        " you have checked so far, in the order and format asked."
+    ),
+}
 
 # Once a worker call's prompt passes this many tokens, the worker writes notes
 # and its conversation restarts from the task and the notes. Every step resends
@@ -330,6 +371,74 @@ the items it applies to, as the task asks. Use the checklist only to find requir
 including rules that carry no number, and add those that the task's definition covers.
 
 {checklist}"""
+
+SCOUT = """You prepare a review for an engineering task in a Linux container with no internet access. Your tools act \
+in the container, and bash starts in {workdir}. Work only from the task's own files; do not search the machine for \
+graders, tests or reference answers. Do not create or change any file outside /tmp. You have {steps} tool-calling \
+turns in all and need only a few of them.
+
+Some tasks have the engineer review, verify, accept, confirm or answer for work done by others: an installation, a \
+submittal, a calculation, a design, a test, an analysis or its set-up. That work is on file as records, such as \
+schedules, drawings, logs, reports, calculation sheets, settings and input files. You find those records, so that \
+each one can be checked on its own before the engineer starts. You do not check them, and you do not work out any \
+part of the task's answer.
+
+1. Read the task text below. If it only has the engineer produce a new design, calculation or document from given \
+inputs, and nobody else's work is to be judged, reply with the single word NONE.
+2. Otherwise list the files under the task's folders with their sizes. To know what a file is, its name and its \
+first lines, its headings or its sheet names are enough: do not read files in full.
+3. Reply without calling a tool. The reply is the list and nothing else, one line per record, the most consequential \
+first, at most {files} lines:
+   path (several paths separated by commas when small files form one record) | what the record is and whose work it \
+documents | the code, standard, specification or approved document it has to comply with, and its path if it is a \
+file of the task
+   Leave out the rules themselves (codes, standards, specifications, criteria, procedures, instructions): a record is \
+checked against them, they are not records. Leave out data the engineer is to design from, and files made during \
+this session."""
+
+REVIEWER = """You are an expert engineer checking one record of work done by others, in a Linux container with no \
+internet access. Your tools act in the container, and bash starts in {workdir}. Work only from the task's own files; \
+do not search the machine for graders, tests or reference answers. Do not create or change any file outside /tmp. \
+You have {steps} tool-calling turns; after them you must answer from what you have.
+
+Another engineer will do the task below. You do not do the task. You check the record named under "Record to check" \
+against what governs it, so that nothing wrong in it is taken over unexamined. A record being on file, signed or \
+marked approved does not make it compliant.
+
+1. Read the record from start to end: every row, entry, note and setting. Convert PDF, Word and spreadsheet files to \
+text first; look at drawings and scanned pages with view_image.
+2. For what governs it, open and read the documents the task provides, where they apply. For a published code or \
+standard that the task names but does not provide, use what you know of its requirements, and name the article. \
+Where a value in the record is said to come from another file of the task, open that file and see whether it does.
+3. Go through the record item by item. For each row, entry or setting, work out which requirement applies to it as \
+it is used here (its material, type, rating, size, location and conditions of use, method, convention, unit, and \
+where its value comes from) and whether the record meets it.
+4. Reply without calling a tool, one line per item, in this order: every DOES NOT COMPLY first, then every CANNOT \
+TELL, then every COMPLIES:
+   item (the row, tag, line or setting, as the record names it) | the requirement and where it is stated (article, \
+clause or page) | what the record shows | COMPLIES, DOES NOT COMPLY or CANNOT TELL | the reason in one sentence
+   Write DOES NOT COMPLY only when you can name the requirement and the value that breaks it. Write CANNOT TELL when \
+the record and the task's files do not let you decide, and say what is missing. Do not leave an item out because it \
+complies: the engineer needs to know what was checked."""
+
+MCP_LOOK_ONLY = """ A record, or what governs it, may be in the task's applications: read there through these tools, \
+but do not create or change anything there."""
+
+REVIEW_NOTE = """
+
+## Check of the records under review
+
+The task has you review or answer for work done by others. Before you started, each record of that work was checked \
+on its own, item by item, against what governs it. The findings are below and in {path}, one line per item:
+item | the requirement and where it is stated | what the record shows | COMPLIES, DOES NOT COMPLY or CANNOT TELL | \
+the reason
+They are leads, not conclusions, and some will be wrong. For every DOES NOT COMPLY and CANNOT TELL line, open the \
+record and the governing text and decide for yourself. A finding that holds belongs in your deliverable: the item, \
+the requirement it does not meet, and what follows from it for the answer the task asks for. Do not report the work \
+as compliant on a point where a finding holds. A finding that does not hold, leave out. The check can also have \
+missed things, so it does not replace your own review.
+
+{findings}"""
 
 AUDIT = """Your answer is not accepted yet. First audit the delivered files against the requirements checklist in \
 {checklist}.
@@ -1063,6 +1172,7 @@ async def compact(session, messages, brief, tokens):
     found = await session.exec(
         f"find {session.workdir} /tmp -type f -newer {START_MARK}"
         f" -not -path '*/__pycache__/*' -not -path '{LIST_DIR}/*'"
+        f" -not -path '{REVIEW_DIR}/*'"
         f" -not -path '{NOTES}' 2>/dev/null | sort | head -n {FILES_SHOWN}"
     )
     files = found["output"].strip()
@@ -1487,6 +1597,133 @@ async def extract(session, task, mcp_note=""):
   return text
 
 
+def record_lines(text):
+  """Returns the records a scout listed, one string per record.
+
+  A record line has the fields of the format, separated by `|`. Other lines of
+  the reply, such as a sentence before the list, are not records.
+
+  Args:
+    text: The scout's reply.
+
+  Returns:
+    The record lines, at most `REVIEW_FILES`; empty when the scout answered
+    NONE or listed nothing.
+  """
+  lines = []
+  for line in text.splitlines():
+    line = re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", line).strip().strip("`").strip("|").strip()
+    if line.upper().strip(".") == "NONE":
+      return []
+    if "|" not in line or set(line) <= set("|-: "):
+      continue
+    if line.lower().startswith("path"):  # a header row
+      continue
+    lines.append(line)
+  return lines[:REVIEW_FILES]
+
+
+def verdicts(text):
+  """Counts a reviewer's lines by verdict.
+
+  Args:
+    text: The reviewer's answer.
+
+  Returns:
+    The counts in the order of `VERDICTS`.
+  """
+  counts = dict.fromkeys(VERDICTS, 0)
+  for line in text.splitlines():
+    for word in VERDICTS:  # "DOES NOT COMPLY" before "COMPLIES"
+      if word in line.upper():
+        counts[word] += 1
+        break
+  return [counts[word] for word in VERDICTS]
+
+
+async def review(session, task, mcp_note=""):
+  """Has the records under review checked one at a time and returns the findings.
+
+  A scout reads the task and lists the records of work done by others that the
+  task has the worker review or answer for; a task that asks for new work only
+  gets NONE and nothing more happens. Each record then goes to a reviewer in a
+  conversation that holds the task and that record alone. The list and every
+  reviewer's answer are logged whole, so a run's record shows what was looked
+  at and what was found.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    task: The task instruction.
+    mcp_note: The system-prompt section on the task's own tools, or `""`.
+
+  Returns:
+    The findings for the worker, or `""` if no record was checked.
+  """
+  await session.log("review: scout starts")
+  extra = mcp_note + (MCP_LOOK_ONLY if mcp_note else "")
+  note = await agent(
+      session,
+      conversation(
+          SCOUT,
+          session,
+          f"## Task\n{task}",
+          extra,
+          steps=SCOUT_STEPS,
+          files=REVIEW_FILES,
+      ),
+      WRAP_UP_SEC,
+      stop=SCOUT_OVER,
+      max_steps=SCOUT_STEPS,
+      scratch_only=True,
+      remind=(SCOUT_WARN, SCOUT_REMIND),
+  )
+  records = record_lines(note)
+  await session.log(f"review: the scout listed {len(records)} record(s)")
+  await log_long(session, "records", note or "(no answer)", prefix="review")
+  parts, totals = [], [0, 0, 0]
+  for n, record in enumerate(records, 1):
+    left = session.time_left()
+    if left is not None and left < GATE_MIN_SEC:
+      await session.log(f"review: record {n} not checked, {left:.0f} s left")
+      break
+    await session.log(f"review: record {n} of {len(records)} starts: {record[:300]}")
+    found = await agent(
+        session,
+        conversation(
+            REVIEWER,
+            session,
+            f"## Task\n{task}\n\n## Record to check\n{record}",
+            extra,
+            steps=REVIEW_STEPS,
+        ),
+        WRAP_UP_SEC,
+        stop=REVIEW_OVER,
+        max_steps=REVIEW_STEPS,
+        scratch_only=True,
+    )
+    counts = verdicts(found)
+    totals = [a + b for a, b in zip(totals, counts)]
+    await session.log(
+        f"review: record {n} done: "
+        + ", ".join(f"{c} {word}" for c, word in zip(counts, VERDICTS))
+        + f", {len(found)} characters"
+    )
+    await log_long(session, f"record {n} findings", found or "(no answer)", prefix="review")
+    if found.strip():
+      parts.append(f"### Record {n}: {record}\n\n{found.strip()}")
+  findings = "\n\n".join(parts)
+  if findings:
+    try:
+      await session.write_file(FINDINGS, findings)
+    except taskbridge.TaskError as exc:
+      await session.log(f"review: the findings could not be written ({exc})")
+  await session.log(
+      f"review: ends: {len(parts)} of {len(records)} record(s) checked, "
+      + ", ".join(f"{c} {word}" for c, word in zip(totals, VERDICTS))
+  )
+  return findings
+
+
 async def audit(session, work, hard, shown):
   """Sends the worker back to audit its deliverables, for up to `GATE_ROUNDS`.
 
@@ -1562,7 +1799,7 @@ async def audit(session, work, hard, shown):
 
 
 async def solve(session):
-  """Runs the checklist, the worker and the audit on `session`.
+  """Runs the checklist, the review of records, the worker and the audit.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -1588,6 +1825,19 @@ async def solve(session):
           f" {CHECKLIST}]"
       )
     brief += LEDGER_NOTE.format(path=CHECKLIST, checklist=checklist)
+  left = session.time_left()
+  findings = (
+      await review(session, task, mcp_note)
+      if REVIEW and (left is None or left >= GATE_MIN_SEC)
+      else ""
+  )
+  if findings:
+    if len(findings) > FINDINGS_CHARS:
+      findings = (
+          f"{findings[:FINDINGS_CHARS]}\n[... cut here; all of it is in"
+          f" {FINDINGS}]"
+      )
+    brief += REVIEW_NOTE.format(path=FINDINGS, findings=findings)
   work = conversation(SYSTEM, session, brief, mcp_note)
   summary = await agent(
       session, work, WRAP_UP_SEC, final=True, compact_at=COMPACT_AT

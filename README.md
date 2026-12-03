@@ -8,7 +8,7 @@ being extended one measured change at a time. It runs on the Google-sponsored
 
 ## How it works
 
-`solve(session)` in `serve.py` has four parts; the last one is off by default.
+`solve(session)` in `serve.py` has five parts; the last one is off by default.
 
 **The checklist.** Before the work starts, an extractor in a conversation of
 its own reads every requirement source of the task from start to end and
@@ -23,8 +23,24 @@ instead of taking the extractor's count, logs the checklist, and gives it to
 the worker as a list to find missed requirements with, not to copy into a
 deliverable.
 
+**The review of records.** Some tasks have the engineer review, accept or
+answer for work done by others, and that work is on file as records: schedules,
+logs, calculation sheets, settings. A scout in a conversation of its own
+(`SCOUT_STEPS` turns, 12) reads the task and the file list and answers with
+those records, one per line with what each has to comply with, or with `NONE`
+when the task only asks for new work. Its answer is the list, so there is no
+file it can fail to write. Each record, at most `REVIEW_FILES` (8), then goes
+to a reviewer in a conversation that holds the task and that one record
+(`REVIEW_STEPS` turns, 20). The reviewer has the extractor's tools, reads the
+record from start to end, opens what governs it, and answers one line per
+item: the requirement and where it is stated, what the record shows, and
+`COMPLIES`, `DOES NOT COMPLY` or `CANNOT TELL`. The harness logs the list and
+every answer whole, writes the answers to `/tmp/review/findings.md`, and adds
+them to the worker's instructions as leads to confirm, not as conclusions.
+`REVIEW=0` leaves this out.
+
 **The worker.** `agent()` sends a system prompt, the task instruction with the
-checklist, and four tools (`bash`, `read_file`, `write_file`, `view_image`).
+checklist and the findings, and four tools (`bash`, `read_file`, `write_file`, `view_image`).
 Each tool call runs in the task container and its result goes back to the
 model with the remaining task time, until the model answers without calling a
 tool. `view_image` reads an image file or a PDF from the container, renders the
@@ -287,7 +303,8 @@ in both tries, and asked openly what stands in the way, it named two of the
 three. In the task, with the rest of the project's records in the
 conversation, it named none in two runs. The knowledge is there, and a
 sentence in the system prompt does not bring it to bear. A pass over the
-records under review in a conversation of its own might; that is not built.
+records under review in a conversation of its own does, on this task; it is
+the last change described in this section.
 
 `frame-extension-method` has the design of its best run and the score of its
 baseline: the register leaves out one hard rule that carries no number, which
@@ -310,6 +327,65 @@ coincidence noted, not a cause shown. The two scores from the same code are
 0.439). That is why the tables here count what a change was for and do not
 lean on the score of one run.
 
+**The review of records.** The probe above said where the failure sits: the
+model knows the code, and in the worker's long conversation the knowledge does
+not reach the rows it reads. So the records go to conversations of their own
+before the worker starts (see "How it works"). The review was first run alone,
+on the task's files without a worker, because that costs less than half of a
+task run and answers two of the three ways it can fail: the scout not listing the
+right records, and a reviewer reading them and finding nothing.
+
+| Review alone, no worker | Records the scout listed | What the reviewers returned | Cost |
+|---|---|---|---|
+| `backfeed-energization-reply`, first try | none: it read files for all 12 turns, began on the task itself, and wrote no list | nothing to review | $0.22 |
+| `backfeed-energization-reply`, scout's answer is the list | 4 | 5 "does not comply", 2 "cannot tell", 72 "complies"; all 3 faults the rubric asks about are among the 5, each with its article | $1.25 |
+| `fire-solve-convergence` | 6 | 81 "does not comply", 15 "cannot tell", 108 "complies"; none of the 6 rubric lines within reach is among them | $1.42 |
+| Four design tasks, scout only | `NONE` in all four | no review | $0.00 to $0.03 each |
+
+The first try failed the way the extractor once had: reading until the turns
+ran out. The scout now answers with the list instead of writing a file, and
+its prompt says a file's name and first lines are enough. When it answers
+`NONE` the worker's instructions are the same text as without the review, so
+a design task cannot do worse for it.
+
+Then one run of each task with the review on (rubric tasks, judged locally by
+Gemini 3.8 Flash, a reference only):
+
+| Task | Two runs before | With the review |
+|---|---|---|
+| `backfeed-energization-reply` | 0.131; 134 steps; $2.78 and 0.164; 118 steps; $1.72 | 0.820; 203 steps; $2.93 |
+| `fire-solve-convergence` | 0.271; 143 steps; $2.04 and 0.326; 152 steps; $2.47 | 0.341; 258 steps; $3.55 |
+
+| What the change was for | Before, both runs | With the review |
+|---|---|---|
+| Rubric points on the faults in the reviewed records (`backfeed-energization-reply`) | 0 of 51 | 40 of 51 |
+| Faults in the reviewed records that the reply names | 0 of 3 | 3 of 3, one with another article than the rubric asks for |
+| Rubric points that passed in the run before and pass again | | 10 of 10 and 42 of 42 |
+| Rubric points within a reviewer's reach on `fire-solve-convergence` | 0 of 42 | 0 of 42 |
+| Rubric points the review cannot reach, as a control (`fire-solve-convergence`) | 0 of 43 | 0 of 43 |
+| "Does not comply" lines the worker checked and did not take over (`backfeed-energization-reply`) | | 1 of 5 |
+
+Each of the four deficiencies in the reply is a line of one reviewer's answer,
+with the same item and article, so the gain comes from the review and not from
+the variation between runs. The worker treated the lines as leads: it read the
+findings in its fourth call, and for the fifth line it wrote the opposite of
+what the reviewer had said. The 11 points that did not move are one fault
+whose reviewer gave a different reason in this run than in the run of the
+review alone, where it gave the one the rubric asks for.
+
+On `fire-solve-convergence` the review changed nothing that is scored and
+cost $1.08 more. Its reviewers pass a setting whose convention is wrong and a
+value that is not in the record it is said to come from, though the prompt
+names convention and source among the things to check. A row that breaks an
+article the model knows is found when the row is looked at alone; a value
+that has to be derived again to be doubted is not. That limit is the model's.
+
+The review took $1.10 of the $2.93 and $1.22 of the $3.55, and 20 to 25 minutes
+each. Two things are not measured yet: a second run of
+`backfeed-energization-reply`, and the review without the earlier sentence
+that tells the worker to check work under review row by row, which stays in
+its prompt.
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -317,11 +393,15 @@ Set these under `env:` in `submission.yaml`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `LEDGER` | `1` | `0` leaves out the checklist |
-| `GATE_ROUNDS` | `0` | Audit rounds after the worker answers. With this at `0` and `LEDGER=0` it is the plain loop, for comparison runs. |
+| `REVIEW` | `1` | `0` leaves out the review of records |
+| `REVIEW_FILES` | `8` | Records reviewed at most; `0` runs the scout alone |
+| `SCOUT_STEPS` | `12` | Tool-calling turns the scout may take to list the records |
+| `REVIEW_STEPS` | `20` | Tool-calling turns the review of one record may take |
+| `GATE_ROUNDS` | `0` | Audit rounds after the worker answers. With this at `0`, `LEDGER=0` and `REVIEW=0` it is the plain loop, for comparison runs. |
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
 | `EXTRACT_WARN` | `15` | Turns before that cap at which the extractor is reminded to write down what it has read |
 | `AUDIT_STEPS` | `60` | Tool-calling turns one audit round may take |
-| `GATE_MIN_SEC` | `1200` | The checklist and an audit round need this much task time left |
+| `GATE_MIN_SEC` | `1200` | The checklist, the review and an audit round each need this much task time left |
 | `COMPACT_AT` | `0` | Prompt tokens at which the worker writes notes and its conversation restarts from the task and the notes. `0` never compacts. |
 | `COMPACT_MIN_SEC` | `600` | No compaction with less task time left than this |
 | `DROP_SIGNATURES` | `0` | `1` sends a Gemini thought signature back with the newest model turn only. The model then stops reasoning. |
@@ -332,7 +412,7 @@ Set these under `env:` in `submission.yaml`.
 
 | File | Purpose |
 |---|---|
-| `serve.py` | The checklist, the worker loop, the audit, and the tool definitions |
+| `serve.py` | The checklist, the review of records, the worker loop, the audit, and the tool definitions |
 | `taskbridge.py` | Serve protocol implementation, unchanged from the kit |
 | `requirements.txt` | Pinned `openai`, `websockets`, `pillow` and `pypdfium2` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |
