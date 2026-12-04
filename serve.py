@@ -201,7 +201,7 @@ SCOUT_WARN = 4  # turns before that cap at which the scout is reminded to answer
 REVIEW_STEPS = int(os.environ.get("REVIEW_STEPS", "20"))  # turns per record
 REVIEW_DIR = "/tmp/review"
 FINDINGS = f"{REVIEW_DIR}/findings.md"  # the reviewers' answers, joined
-FINDINGS_CHARS = 60_000  # longer findings reach the worker cut short
+FINDINGS_CHARS = 60_000  # longer findings reach the worker shortened
 VERDICTS = ("DOES NOT COMPLY", "CANNOT TELL", "COMPLIES")  # checked in order
 SCOUT_OVER = {
     "role": "user",
@@ -1641,6 +1641,37 @@ def verdicts(text):
   return [counts[word] for word in VERDICTS]
 
 
+def fitted(findings):
+  """Fits the findings into the worker's task.
+
+  Findings of up to `FINDINGS_CHARS` are returned as they are. Longer ones lose
+  their COMPLIES lines first: the records follow one another, so a cut at the
+  end would take the last records whole, their DOES NOT COMPLY lines included.
+  What is still too long after that is cut at the end. The file keeps it all.
+
+  Args:
+    findings: The reviewers' answers, one record after the other.
+
+  Returns:
+    The findings to put into the worker's task.
+  """
+  if len(findings) <= FINDINGS_CHARS:
+    return findings
+  kept = []
+  for line in findings.splitlines():
+    upper = line.upper()
+    verdict = next((w for w in VERDICTS if w in upper), "")
+    if verdict != "COMPLIES" or line.startswith("### Record "):  # a heading
+      kept.append(line)
+  short = "\n".join(kept)
+  if len(short) > FINDINGS_CHARS:
+    short = f"{short[:FINDINGS_CHARS]}\n[... cut here]"
+  return (
+      f"{short}\n[The lines that say COMPLIES are left out here to keep this"
+      f" short; all of it is in {FINDINGS}]"
+  )
+
+
 async def review(session, task, mcp_note=""):
   """Has the records under review checked one at a time and returns the findings.
 
@@ -1832,12 +1863,7 @@ async def solve(session):
       else ""
   )
   if findings:
-    if len(findings) > FINDINGS_CHARS:
-      findings = (
-          f"{findings[:FINDINGS_CHARS]}\n[... cut here; all of it is in"
-          f" {FINDINGS}]"
-      )
-    brief += REVIEW_NOTE.format(path=FINDINGS, findings=findings)
+    brief += REVIEW_NOTE.format(path=FINDINGS, findings=fitted(findings))
   work = conversation(SYSTEM, session, brief, mcp_note)
   summary = await agent(
       session, work, WRAP_UP_SEC, final=True, compact_at=COMPACT_AT

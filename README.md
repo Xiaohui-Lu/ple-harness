@@ -37,7 +37,10 @@ item: the requirement and where it is stated, what the record shows, and
 `COMPLIES`, `DOES NOT COMPLY` or `CANNOT TELL`. The harness logs the list and
 every answer whole, writes the answers to `/tmp/review/findings.md`, and adds
 them to the worker's instructions as leads to confirm, not as conclusions.
-`REVIEW=0` leaves this out.
+Findings of more than 60,000 characters go to the worker without their
+`COMPLIES` lines (the file keeps them), so that a cut at the end does not take
+the last records' `DOES NOT COMPLY` lines; neither measured run reached that
+length. `REVIEW=0` leaves this out.
 
 **The worker.** `agent()` sends a system prompt, the task instruction with the
 checklist and the findings, and four tools (`bash`, `read_file`, `write_file`, `view_image`).
