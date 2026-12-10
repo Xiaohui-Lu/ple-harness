@@ -71,6 +71,23 @@ model calls `mcp_find` to see a tool's parameters and `mcp_call` to run it.
 The extractor gets the same tools, with the instruction to read through them
 and not to create or change anything.
 
+**A file as a tool argument.** A tool that stores a file takes the whole file
+as one base64 string, and a model cannot type a file out. A string argument
+written as `@base64:<path>` or `@text:<path>` is replaced by the harness with
+that file's content before the call, and the note on the task's tools says so.
+Without it, on both public tasks run so far that ask for a document in the
+project's file store, the worker retyped or rebuilt the file to make it fit an
+argument and then looked for other ways in: it read the tool server's code,
+looked for credentials and tried the service directly. One run of
+`pre-application-capacity-response` before and one after, judged by Claude
+Opus 5.5: calls to the upload tool 5 and 1; worker commands reaching outside
+the task's folders 7 and 0; the file in the application a rebuilt copy of
+10,131 bytes and then the delivered file itself, 60,254 bytes; harness cost
+$3.56 and $1.83; score 0.205 and 0.179, where the two rubric lines that
+changed are one for the stored file (now passed) and one for the wording of
+the reply. The change takes away wasted turns and the wandering. It does not
+raise the score.
+
 **The audit (off by default).** With `GATE_ROUNDS` above 0 the worker's answer
 is not accepted as it stands. The worker is sent back to write an audit file
 with one line per `HARD` item: the value it reads out of the delivered file,

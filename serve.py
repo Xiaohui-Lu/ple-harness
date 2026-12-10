@@ -310,19 +310,29 @@ finish."""
 # The task's own tools (MCP servers), when it has any: offered as functions up
 # to MCP_DIRECT_CHARS of JSON in all, else listed by name and reached through
 # mcp_find and mcp_call. From the kit's custom-openai sample.
+# A task tool may take a whole file as one argument (an upload). The model
+# cannot type a file out, so it names the file and the harness fills it in.
+FROM_FILE = re.compile(r"@(base64|text):(.+)", re.S)
+FROM_FILE_NOTE = (
+    " A string parameter may be written as `@base64:<path>` or `@text:<path>`:"
+    " the harness sends that local file's content in its place"
+    " (base64-encoded, or as text), so a file never has to be typed out as an"
+    " argument."
+)
+
 MCP_DIRECT_CHARS = 40_000
 MAX_TOOLS = 128  # functions one request may offer
 MCP_DIRECT = """
 
 The task also offers its own tools for its project applications (the functions named <server>__<tool>). Some inputs \
 may be only there, and the task may ask for something to be done in an application. Reach an application only \
-through these tools; do not connect to its database or its service yourself."""
+through these tools; do not connect to its database or its service yourself.""" + FROM_FILE_NOTE
 MCP_CATALOG = """
 
 The task also offers its own tools for its project applications, listed below by server. Some inputs may be only \
 there, and the task may ask for something to be done in an application. Call mcp_find to see a tool's parameters, \
 then mcp_call to run it. Reach an application only through these tools; do not connect to its database or its \
-service yourself.
+service yourself.{from_file}
 {catalog}"""
 MCP_READ_ONLY = """ Read requirement sources in the task's applications too, through these tools, but do not create \
 or change anything there."""
@@ -597,7 +607,7 @@ MCP_TOOLS = [
             "name": "mcp_call",
             "description": (
                 "Run one of the task's own tools. `arguments` is a JSON object"
-                " with its parameters, as mcp_find shows them."
+                " with its parameters, as mcp_find shows them." + FROM_FILE_NOTE
             ),
             "parameters": {
                 "type": "object",
@@ -712,7 +722,7 @@ async def connect_mcp(session):
   servers = {}
   for name, (server, _) in session.mcp.items():
     servers.setdefault(server.name, []).append(name)
-  return MCP_CATALOG.format(
+  return MCP_CATALOG.format(from_file=FROM_FILE_NOTE, 
       catalog="\n".join(f"{s}: {', '.join(n)}" for s, n in servers.items())
   )
 
@@ -777,7 +787,7 @@ async def run_mcp(session, name, args):
       args = json.loads(args or "{}")
   server, t = session.mcp[name]
   try:
-    return clip(await server.call(t["name"], args))
+    return clip(await server.call(t["name"], await from_files(session, args)))
   except (taskbridge.MCPError, taskbridge.TaskError, RuntimeError) as exc:
     return f"error: {type(exc).__name__}: {exc}"
 
@@ -969,6 +979,34 @@ async def view_image(session, args):
       " picture is in the next message."
   )
   return text, {"type": "image_url", "image_url": {"url": url}}
+
+
+async def from_files(session, value):
+  """Fills in the arguments of a task tool that name a local file.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    value: The arguments, or a part of them.
+
+  Returns:
+    The same, with each `@base64:<path>` or `@text:<path>` string replaced by
+    that file's content.
+  """
+  if isinstance(value, str):
+    found = FROM_FILE.fullmatch(value.strip())
+    if not found:
+      return value
+    data = await read_bytes(
+        session, os.path.join(session.workdir, found.group(2).strip())
+    )
+    if found.group(1) == "base64":
+      return base64.b64encode(data).decode()
+    return data.decode("utf-8", "replace")
+  if isinstance(value, list):
+    return [await from_files(session, v) for v in value]
+  if isinstance(value, dict):
+    return {k: await from_files(session, v) for k, v in value.items()}
+  return value
 
 
 async def run_tool(session, fn, scratch_only=False):
