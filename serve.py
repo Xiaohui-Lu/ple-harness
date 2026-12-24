@@ -295,8 +295,9 @@ for. Write each deliverable exactly where and in the format the task asks, then 
 put into one of the task's applications through a tool (an upload, an attachment) is a deliverable too: save it in \
 the task's folder as well, under the name it has in the application. When a check you wrote reports no problem, first \
 run it on a copy you broke on purpose and confirm that it reports the fault: a check that cannot fail proves nothing. \
-When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
-results."""
+Do not sign for a named person: put no signature, "/s/" mark or seal in someone's name, and leave the signature block \
+for that person to complete. When you are done, reply without calling a tool: a short summary of each deliverable, \
+where it is, and the key results."""
 
 EXTRACTOR = """You prepare the requirements checklist for an engineering task in a Linux container with no internet \
 access. Another engineer does the task from your checklist and is held to it line by line, so it has to be complete \
