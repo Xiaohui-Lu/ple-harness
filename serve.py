@@ -837,6 +837,16 @@ def marked(messages):
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      # a message of several parts (the pictures of view_image): the marker
+      # goes on its last part; on the message itself it is not passed on
+      out[i] = {
+          **m,
+          "content": [
+              *content[:-1],
+              {**content[-1], "cache_control": {"type": "ephemeral"}},
+          ],
+      }
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
