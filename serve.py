@@ -463,9 +463,10 @@ item | the requirement and where it is stated | what the record shows | COMPLIES
 the reason
 They are leads, not conclusions, and some will be wrong. For every DOES NOT COMPLY and CANNOT TELL line, open the \
 record and the governing text and decide for yourself. A finding that holds belongs in your deliverable: the item, \
-the requirement it does not meet, and what follows from it for the answer the task asks for. Do not report the work \
-as compliant on a point where a finding holds. A finding that does not hold, leave out. The check can also have \
-missed things, so it does not replace your own review.
+the requirement it does not meet, and what follows from it for the answer the task asks for. State it as a \
+non-compliance and say what has to be done about it; do not soften it into advice that the other party verify or \
+confirm the point. Do not report the work as compliant on a point where a finding holds. A finding that does not \
+hold, leave out. The check can also have missed things, so it does not replace your own review.
 
 {findings}"""
 
