@@ -199,6 +199,9 @@ REVIEW_FILES = int(os.environ.get("REVIEW_FILES", "8"))  # records checked at mo
 SCOUT_STEPS = int(os.environ.get("SCOUT_STEPS", "12"))  # turns to list them
 SCOUT_WARN = 4  # turns before that cap at which the scout is reminded to answer
 REVIEW_STEPS = int(os.environ.get("REVIEW_STEPS", "20"))  # turns per record
+# Turns before that cap at which a reviewer is reminded to answer: one that
+# read until the cap gave an empty answer when told to stop.
+REVIEW_WARN = int(os.environ.get("REVIEW_WARN", "5"))
 REVIEW_DIR = "/tmp/review"
 FINDINGS = f"{REVIEW_DIR}/findings.md"  # the reviewers' answers, joined
 FINDINGS_CHARS = 60_000  # longer findings reach the worker shortened
@@ -221,6 +224,11 @@ REVIEW_OVER = {
         " you have checked so far, in the order and format asked."
     ),
 }
+REVIEW_REMIND = (
+    f"[{REVIEW_WARN} tool-calling turns left. Reply now with the line for every"
+    " item you have checked, in the order and format asked; take another turn"
+    " only for an item you cannot judge without it.]"
+)
 
 # Once a worker call's prompt passes this many tokens, the worker writes notes
 # and its conversation restarts from the task and the notes. Every step resends
@@ -1779,6 +1787,7 @@ async def review(session, task, mcp_note=""):
         stop=REVIEW_OVER,
         max_steps=REVIEW_STEPS,
         scratch_only=True,
+        remind=(REVIEW_WARN, REVIEW_REMIND),
     )
     counts = verdicts(found)
     totals = [a + b for a, b in zip(totals, counts)]
