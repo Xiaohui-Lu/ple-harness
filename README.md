@@ -406,6 +406,33 @@ each. Two things are not measured yet: a second run of
 that tells the worker to check work under review row by row, which stays in
 its prompt.
 
+## After the exported run
+
+The 29 exports in `artifacts/` were produced by commit `5a477a7`. Six small
+changes came after it, one commit each. Each was tested on a copy first, on
+the tasks where its failure had shown, one run each.
+
+| Change | The failure it is for | Before | After |
+|---|---|---|---|
+| The Claude cache mark goes on the last content block of a picture message | After `view_image` the next call was not read from cache (Claude Opus 5.5, `data-hall-mep-routing`) | 36 uncached calls, $11.94 | 0, $3.73 |
+| A reviewer is reminded to answer five turns before its cap (`REVIEW_WARN`) | A review conversation read until its cap and returned nothing: 3 of 139 in earlier runs | | 10 of 10 answered |
+| A token budget for the task (`TOKEN_BUDGET`) | Stage 2 stops a task at 100 million tokens; the harness kept no count | | Walked through on the smoke task with a budget of 2,500 |
+| Worker prompt: a file put into an application is also saved in the task folder | The deliverable existed only inside the application (`solar-witness-test-package`, three program-graded criteria) | 0 of 3 | 3 of 3 |
+| Worker prompt: no signature in a named person's name | The worker typed "/s/" and a name for named engineers and managers | "/s/" lines for three people | blank signature blocks |
+| A finding the worker confirms is stated as a non-compliance | The review found a breach and the reply turned it into advice to "verify" (`backfeed-energization-reply`, the 51 points the review can reach) | 23 | 51 |
+
+The last row is one run against one run; two earlier runs of the same task
+scored 42 and 42 of those 51 points, so part of the difference is variance.
+
+A seventh change was tested and left out. A prompt sentence told the worker
+to check a hard requirement as it is worded and not to hand in a design that
+passes only on an assumption about what the grader ignores. It was aimed at
+the routing tasks, where the worker leaves overlapping pipe joints out of its
+own clash check. With the first wording both routing runs took a note about
+metres literally and wrote a model collapsed to the origin. With a second
+wording, limited to the scope of the worker's own check, the check still
+left the joints out (26 hard clashes, score 0).
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
@@ -417,6 +444,8 @@ Set these under `env:` in `submission.yaml`.
 | `REVIEW_FILES` | `8` | Records reviewed at most; `0` runs the scout alone |
 | `SCOUT_STEPS` | `12` | Tool-calling turns the scout may take to list the records |
 | `REVIEW_STEPS` | `20` | Tool-calling turns the review of one record may take |
+| `REVIEW_WARN` | `5` | Turns before that cap at which a reviewer is reminded to answer |
+| `TOKEN_BUDGET` | `85000000` | Prompt plus completion tokens of all roles after which the step under way wraps up; `0` is no limit |
 | `GATE_ROUNDS` | `0` | Audit rounds after the worker answers. With this at `0`, `LEDGER=0` and `REVIEW=0` it is the plain loop, for comparison runs. |
 | `EXTRACT_STEPS` | `60` | Tool-calling turns the checklist may take |
 | `EXTRACT_WARN` | `15` | Turns before that cap at which the extractor is reminded to write down what it has read |
