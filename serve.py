@@ -146,6 +146,14 @@ DROP_SIGNATURES = "gemini" in MODEL.lower() and (
     os.environ.get("DROP_SIGNATURES", "0") != "0"
 )
 
+# The tokens one task may take: prompt and completion tokens of every call of
+# every role, added up. Past it the step under way is told to stop and answer,
+# as at the time limit, and no further record is reviewed. Stage 2 stops a task
+# at 100 million tokens; the most a public task took was 59 million. 0 is no
+# limit.
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "85000000"))
+TOKENS_USED = 0  # by all roles of the task so far
+
 # Whether an extractor writes the requirements checklist before the work.
 LEDGER = os.environ.get("LEDGER", "1") != "0"
 # Audit rounds after the worker's answer. Off by default: on Gemini 3.8 Flash
@@ -1311,6 +1319,7 @@ async def agent(
   Returns:
     The answer this step ended with, or `""` if it gave none.
   """
+  global TOKENS_USED
   # head: the start of an answer cut off at the output limit
   nudges, head, waits, steps = 0, "", iter(RETRY_WAITS), 0
   # asked: the step count when notes were asked for, or None; rebase: whether
@@ -1321,8 +1330,16 @@ async def agent(
   while True:
     left = session.time_left()  # None when the task has no time limit
     out_of_time = left is not None and left < until
-    wrap_up = out_of_time or (max_steps is not None and steps >= max_steps)
+    spent = 0 < TOKEN_BUDGET <= TOKENS_USED
+    wrap_up = (
+        out_of_time or spent or (max_steps is not None and steps >= max_steps)
+    )
     if wrap_up and messages[-1:] != [stop]:  # asked once, also on a retry
+      if spent:
+        await session.log(
+            f"budget: {TOKENS_USED} tokens used, the limit is {TOKEN_BUDGET};"
+            " this step wraps up"
+        )
       messages.append(dict(stop))
     # A call still running when the time-based wrap-up starts is stopped. The
     # answer to a wrap-up gets the rest of this step's time, and at least
@@ -1357,6 +1374,9 @@ async def agent(
       raise
     waits = iter(RETRY_WAITS)
     if reply.usage:
+      TOKENS_USED += (reply.usage.prompt_tokens or 0) + (
+          reply.usage.completion_tokens or 0
+      )
       tokens = reply.usage.prompt_tokens or tokens
       if rebase:  # the next compaction waits for the prompt to grow again
         next_at, rebase = max(compact_at, tokens + compact_at // 2), False
@@ -1772,6 +1792,9 @@ async def review(session, task, mcp_note=""):
     left = session.time_left()
     if left is not None and left < GATE_MIN_SEC:
       await session.log(f"review: record {n} not checked, {left:.0f} s left")
+      break
+    if 0 < TOKEN_BUDGET <= TOKENS_USED:
+      await session.log(f"review: record {n} not checked, token budget used")
       break
     await session.log(f"review: record {n} of {len(records)} starts: {record[:300]}")
     found = await agent(
