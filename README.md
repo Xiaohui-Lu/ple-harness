@@ -433,6 +433,19 @@ metres literally and wrote a model collapsed to the origin. With a second
 wording, limited to the scope of the worker's own check, the check still
 left the joints out (26 hard clashes, score 0).
 
+## Later runs
+
+These results came after this README was written; the Kaggle write-up has the
+details.
+
+- All 29 tasks ran again on the submitted code: mean 0.311 (exported run 0.327).
+- `data-hall-mep-routing`: with the broken-copy rule the clash check held in
+  2 of 8 runs; the other six scored 0.
+- `data-center-site-model`: 0 in 2 of 5 runs of the submitted code (a road
+  through two buildings that the worker's check did not cover).
+- `division-26-specifications`: 0 in 1 of 11 runs (sections written from
+  scratch instead of edited from the guide specification).
+
 ## Settings
 
 Set these under `env:` in `submission.yaml`.
